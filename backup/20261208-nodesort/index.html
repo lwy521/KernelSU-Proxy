@@ -1,0 +1,1237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Tailscale 反代</title>
+<meta name="color-scheme" content="light dark">
+<style>
+/* 默认深色；跟随系统（WebView 会继承 Android 深色模式） */
+:root{
+  color-scheme:light dark;
+  --bg:#0f1116;--card:#181b22;--card2:#12141a;--line:#272b36;
+  --fg:#e6e8ee;--dim:#8b93a7;--input:#0b0d12;--btn:#20242e;
+  --acc:#4c8dff;--ok:#2fbf71;--bad:#e5534b;--warn:#d29922;
+  --okbg:rgba(47,191,113,.4);--badbg:rgba(229,83,75,.4);
+  --warnbg:rgba(210,153,34,.4);--accbg:rgba(76,141,255,.4);
+  --divider:rgba(255,255,255,.04);--toastbg:#232733;--maskbg:rgba(0,0,0,.72);
+}
+@media (prefers-color-scheme:light){
+  :root{
+    --bg:#f5f6f8;--card:#ffffff;--card2:#f0f1f4;--line:#e2e4e9;
+    --fg:#1a1d24;--dim:#6b7280;--input:#ffffff;--btn:#f0f1f4;
+    --acc:#2563eb;--ok:#16a34a;--bad:#dc2626;--warn:#b45309;
+    --okbg:rgba(22,163,74,.25);--badbg:rgba(220,38,38,.25);
+    --warnbg:rgba(180,83,9,.25);--accbg:rgba(37,99,235,.25);
+    --divider:rgba(0,0,0,.06);--toastbg:#ffffff;--maskbg:rgba(0,0,0,.4);
+  }
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;padding:16px 14px 32px;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,Roboto,"PingFang SC",sans-serif;transition:background .2s,color .2s}
+h1{font-size:18px;margin:0 0 4px}
+.sub{color:var(--dim);font-size:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+.card h2{font-size:12px;margin:0 0 10px;color:var(--dim);font-weight:500;letter-spacing:.4px;text-transform:uppercase}
+.row{display:flex;align-items:center;gap:8px;padding:7px 0;font-size:13px}
+.row+.row{border-top:1px solid var(--divider)}
+.dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dim)}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+.row .k{color:var(--dim);min-width:90px;flex:none}
+.row .v{font-family:monospace;font-size:12px;word-break:break-all}
+.tgt{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px}
+.tgt .l1{display:flex;align-items:center;gap:8px;font-size:13px}
+.tgt .port{font-family:monospace;font-weight:600;color:var(--acc);font-size:14px}
+.tgt .arrow{color:var(--dim)}
+.tgt .dest{font-family:monospace;font-size:12px;color:var(--dim);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tgt .name{font-size:11px;color:var(--dim);padding:1px 6px;border:1px solid var(--line);border-radius:5px;flex:none}
+.tgt .ops{display:flex;gap:6px;flex:none}
+.tgt .l2{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11px;color:var(--dim);min-width:0;overflow:hidden}
+.badge{font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid var(--line);flex:none}
+.desc{font-size:11px;color:var(--fg);opacity:.85;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 分隔符放在 desc 之后的第一个徽章上，desc 截断时不会一起被吃掉 */
+.desc+.badge:before{content:'·';margin-right:6px;color:var(--dim);opacity:.6}
+.badge.up{color:var(--ok);border-color:var(--okbg)}
+.badge.dn{color:var(--bad);border-color:var(--badbg)}
+.badge.lock{color:var(--warn);border-color:var(--warnbg)}
+.badge.auth{color:var(--acc);border-color:var(--accbg)}
+button{font:inherit;font-size:12px;padding:5px 10px;border-radius:7px;border:1px solid var(--line);background:var(--btn);color:var(--fg);cursor:pointer}
+button:active{opacity:.65}
+button:disabled{opacity:.35}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}
+button.dng{color:var(--bad);border-color:var(--badbg)}
+button.sm{padding:3px 8px;font-size:11px}
+.acts{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
+.acts button{flex:1;min-width:100px;padding:10px}
+pre{background:var(--input);border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;line-height:1.5;overflow:auto;max-height:230px;margin:8px 0 0;font-family:monospace;color:var(--dim);white-space:pre-wrap;word-break:break-all}
+.empty{color:var(--dim);text-align:center;padding:18px 0;font-size:13px}
+.mask{position:fixed;inset:0;background:var(--maskbg);display:none;align-items:center;justify-content:center;padding:18px;z-index:50}
+.mask.on{display:flex}
+.modal{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;width:100%;max-width:400px}
+.modal h3{margin:0 0 14px;font-size:15px}
+.fld{margin-bottom:12px}
+.fld label{display:block;font-size:11px;color:var(--dim);margin-bottom:5px}
+.fld input{width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--line);background:var(--input);color:var(--fg);font:inherit;font-size:13px;font-family:monospace}
+.fld input:focus{outline:none;border-color:var(--acc)}
+.fld .hint{font-size:10px;color:var(--dim);margin-top:4px}
+.toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%) translateY(80px);background:var(--toastbg);border:1px solid var(--line);border-radius:10px;padding:10px 16px;font-size:13px;opacity:0;transition:.25s;z-index:99;max-width:88%;text-align:center}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast.ok{border-color:var(--okbg)}
+.toast.bad{border-color:var(--badbg)}
+/* ---- MULTI 卡片 v2 ---- */
+.mt{display:flex;align-items:center;gap:16px;padding:4px 0}
+.mt-ring{width:64px;height:64px;flex:none;position:relative}
+.mt-ring svg{transform:rotate(-90deg)}
+.mt-ring .val{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;font-family:monospace}
+.mt-main{flex:1;min-width:0}
+.mt-state{font-size:15px;font-weight:600;margin-bottom:6px}
+.mt-downs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.mt-downs .d{font-size:11px;font-family:monospace;color:var(--bad);background:var(--badbg);border:1px solid var(--bad);border-radius:6px;padding:2px 8px;opacity:.85}
+.mt-evs{border-top:1px solid var(--divider);padding-top:6px;margin-top:2px}
+/* flex：时间定宽不换行，内容可折行且与内容起始列对齐 */
+.mt-ev{display:flex;align-items:flex-start;font-size:11px;color:var(--dim);font-family:monospace;line-height:1.65;margin-bottom:2px}
+.mt-ev .t{flex:0 0 auto;color:var(--dim);opacity:.55;margin-right:5px;white-space:nowrap}
+.mt-ev .b{flex:1 1 auto;min-width:0;word-break:break-all}
+.mt-ev .pid{color:var(--fg)}
+#nav{display:flex;gap:6px;margin:12px 0;flex-wrap:wrap}
+#nav button{flex:1;min-width:58px;padding:8px 6px;border-radius:10px;border:1px solid var(--line,#e5e7eb);background:transparent;color:var(--dim,#666);font-size:13px}
+#nav button.on{background:var(--accent,#2563eb);border-color:var(--accent,#2563eb);color:#fff}
+.pmsel{flex:1;background:transparent;border:1px solid var(--line,#e5e7eb);border-radius:10px;padding:9px 6px;font-size:13px;color:var(--dim,#666)}
+.pmsel.on{background:var(--accent,#2563eb);border-color:var(--accent,#2563eb);color:#fff}
+</style>
+</head>
+<body>
+<h1>Tailscale 反代网关</h1>
+<div class="sub" id="modver">加载中…</div>
+<nav id="nav">
+<button data-p="home" class="on">状态</button><button data-p="map">映射</button><button data-p="proxy">代理</button><button data-p="set">设置</button><button data-p="nodes">节点</button>
+</nav>
+<div id="page-home"><div class="card"><h2>运行状态</h2><div id="status"><div class="empty">检测中…</div></div></div>
+<div class="card"><h2>健康状态 <span id="mtDate" style="font-weight:400;color:var(--dim);text-transform:none;letter-spacing:0"></span></h2><div id="multi"><div class="empty">检测中…</div></div></div>
+<div class="card"><h2>网络接管</h2>
+<div class="tgt"><div class="l1"><span class="name">TUN 网卡（tailscaled）</span><span class="dest" id="tunState" style="font-size:13px;color:var(--dim)">读取中</span></div><div class="l2"><button id="tunBtn" onclick="toggleTun()">切换</button><span class="badge">实验性</span></div></div>
+<div class="tgt"><div class="l1"><span class="name">系统直连（mihomo）</span><span class="dest" id="mihomoState" style="font-size:13px;color:var(--dim)">读取中</span></div><div class="l2"><button id="mihomoBtn" onclick="toggleMihomo()">切换</button><span class="badge">100.x 直连</span></div></div>
+</div>
+<div class="card"><h2>无线调试</h2>
+<div class="tgt"><div class="l1"><span class="name">ADB 状态</span><span class="dest" id="adbState" style="font-size:13px;color:var(--dim)">-</span></div></div>
+<div class="tgt"><div class="l1"><span class="name">无线授权</span><span class="dest" id="adbWifiCount" style="font-size:13px;color:var(--dim)">-</span></div><div class="l2"><button class="sm" onclick="showWifiList()">点击查看</button></div></div>
+</div>
+</div><div id="page-map" style="display:none"><div class="card"><h2>端口映射</h2><div id="list"><div class="empty">加载中…</div></div>
+<div class="acts" style="margin-top:12px"><button onclick="openEdit(-1)">＋ 新增映射</button></div></div>
+
+</div><div id="page-proxy" style="display:none">
+<div class="card"><h2>代理模式</h2>
+<div class="tgt"><div class="l1"><span class="name">当前模式</span><span class="dest" id="proxyModeTxt" style="font-size:13px;color:var(--fg,#111)">读取中</span></div><div class="l2"><span class="badge" id="proxyBadge">-</span></div></div>
+<div id="pmGroup" style="display:flex;gap:6px;margin:8px 0 6px">
+<button class="pmsel" data-mode="rule" onclick="setProxyMode('rule')">规则</button>
+<button class="pmsel" data-mode="global" onclick="setProxyMode('global')">全局</button>
+<button class="pmsel" data-mode="direct" onclick="setProxyMode('direct')">直连</button>
+</div>
+<div style="font-size:12px;color:var(--dim,#666);line-height:1.6">规则：订阅规则 + 国内直连，其余走节点。<br>全局：除本地/100.x 外全部走节点。<br>直连：除 100.x 外全部直连。</div>
+</div>
+<div class="card"><h2>Geo 资源</h2>
+<div class="tgt"><div class="l1"><span class="name">MMDB / GEOIP / GEOSITE</span><span class="dest" id="geoState" style="font-size:13px;color:var(--dim,#666)">-</span></div><div class="l2"><button onclick="updateGeox()">更新</button></div></div>
+<div style="font-size:12px;color:var(--dim,#666);line-height:1.6">经 mihomo 自己的 7891 端口从 meta-rules-dat 下载，不依赖其它 App。更新会重启 mihomo，断网约 10 秒。</div>
+</div>
+<div class="card"><h2>广告拦截</h2>
+<div class="tgt"><div class="l1"><span class="name">规则数量</span><span class="dest" id="adRules" style="font-size:13px;color:var(--ok,#0a7d32)">-</span></div></div>
+<div class="tgt"><div class="l1"><span class="name">累计拦截</span><span class="dest" id="adBlocked" style="font-size:13px;color:var(--ok,#0a7d32)">-</span></div></div>
+<div class="tgt"><div class="l1"><span class="name">逃逸数量</span><span class="dest" id="adEscaped" style="font-size:13px;color:var(--bad,#c62828)">-</span></div></div>
+<div class="acts" style="margin-top:0"><button onclick="syncEscaped()">同步入规则</button></div>
+</div>
+</div>
+<div id="page-set" style="display:none"><div class="card"><h2>全局设置</h2>
+<div id="glist"><div class="empty">加载中…</div></div>
+<div class="acts" style="margin-top:12px"><button onclick="openGlobalEdit()">✎ 编辑全局设置</button></div>
+</div>
+<div class="card"><h2>操作</h2>
+<div class="acts" style="margin-top:0"><button onclick="restartProxy()">重启映射</button><button onclick="showLog()">日志</button></div>
+<div class="acts" style="margin-top:6px"><button onclick="openLogClear()">清理日志</button></div>
+<pre id="log" style="display:none;max-height:40vh;overflow:auto"></pre>
+</div>
+<div class="card"><h2>订阅</h2>
+<div class="tgt"><div class="l1"><span class="name">订阅地址</span><span class="dest" id="subUrlShow" style="font-size:12px;color:var(--dim,#666);word-break:break-all">未配置</span></div><div class="l2"><button class="sm" onclick="openSubEdit()">编辑</button></div></div>
+<div class="tgt"><div class="l1"><span class="name">节点状态</span><span class="dest" id="subState" style="font-size:13px;color:var(--dim,#666)">未配置</span></div><div class="l2"><button class="sm" onclick="updateSub()">更新</button></div></div>
+</div>
+<div class="card"><h2>备份</h2>
+<div class="acts" style="margin-top:0"><button onclick="exportCfg()">导出配置</button><button onclick="importCfg()">导入配置</button></div>
+<input type="file" id="importFile" accept=".json,application/json" style="display:none" onchange="handleImportFile(event)">
+<pre id="io" style="display:none"></pre></div>
+</div><div id="page-nodes" style="display:none"><div class="card"><h2>节点 <span id="nodeCount" style="font-weight:400;color:var(--dim,#666);font-size:12px"></span></h2>
+<div class="acts" style="margin-top:0"><button onclick="testAll()">全部测速</button></div>
+<div id="nodeList"><div class="empty">加载中…</div></div>
+</div>
+</div><div class="mask" id="lmask"><div class="modal">
+<h3>清理日志</h3>
+<div id="logList" style="font-size:13px;line-height:1.9;max-height:45vh;overflow:auto"></div>
+<div class="acts"><button onclick="closeLogClear()">取消</button><button class="pri" onclick="doLogClear()">清理选中</button></div>
+</div></div>
+<div class="mask" id="wmask"><div class="modal">
+<h3>已授权的 WiFi</h3>
+<div id="wifiList" style="font-size:13px;line-height:1.9;max-height:40vh;overflow:auto"></div>
+<div class="acts"><button onclick="closeWifiList()">关闭</button></div>
+</div></div>
+<div class="mask" id="smask"><div class="modal">
+<h3>编辑订阅地址</h3>
+<div class="fld"><label>订阅 URL</label><input id="sSubUrl" placeholder="https://.../subscribe?token=..." autocomplete="off"></div>
+<div class="acts"><button onclick="closeSubEdit()">取消</button><button class="pri" onclick="applySubEdit()">保存并更新</button></div>
+</div></div>
+<div class="mask" id="mask"><div class="modal">
+<h3 id="mTitle">编辑映射</h3>
+<div class="fld"><label>本地端口</label><input id="fLocal" type="number" placeholder="13108"></div>
+<div class="fld"><label>目标主机</label><input id="fRHost" placeholder="100.126.173.70"></div>
+<div class="fld"><label>目标端口</label><input id="fRPort" type="number" placeholder="8080"></div>
+<div class="fld"><label>名称</label><input id="fName" placeholder="my-service"><div class="hint">小写字母/数字/短横线</div></div>
+<div class="fld"><label>描述（可选）</label><input id="fDesc" placeholder="例如：客厅摄像头 / V2243A 调试口" maxlength="200"><div class="hint">显示在端口列表的状态行，留空则不显示</div></div>
+<div class="fld"><label>探测协议</label><select id="fProbe" style="width:100%;padding:9px 11px;border-radius:8px;border:1px solid var(--line);background:var(--input);color:var(--fg);font:inherit;font-size:13px"><option value="auto">自动（TCP 存活即可，默认）</option><option value="http">HTTP（严格，需返回有效 HTTP 应答）</option><option value="tcp">TCP（同自动）</option></select><div class="hint">非 HTTP 服务（如 adb、SSH）请选 TCP 或自动，否则可能被误判离线</div></div>
+<div class="fld"><label>注入 Authorization（可选）</label><input id="fAuth" placeholder="Bearer xxx"><div class="hint">留空则直接透传</div></div>
+<div class="acts"><button onclick="closeEdit()">取消</button><button class="pri" onclick="applyEdit()">确定</button></div>
+</div></div>
+<div class=mask id=gmask><div class=modal>
+<h3>编辑全局设置</h3>
+<div class=fld><label>SOCKS5 主机</label><input id=gfHost placeholder=127.0.0.1></div>
+<div class=fld><label>SOCKS5 端口</label><input id=gfPort type=number placeholder=1080></div>
+<div class=fld><label>空闲超时（秒）</label><input id=gfIdle type=number placeholder=1800><div class=hint>长连接在此时间内无数据才断开</div></div>
+<div class=fld><label>健康探测间隔（秒）</label><input id=gfHInt type=number placeholder=20><div class=hint>proxy 内部探测上游的周期，留空用默认 20 秒</div></div>
+<div class=fld><label>健康探测超时（秒）</label><input id=gfHTo type=number placeholder=4><div class=hint>留空用默认 4 秒</div></div>
+<div class=acts><button onclick=closeGlobalEdit()>取消</button><button class=pri onclick=applyGlobalEdit()>确定</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
+<script>
+var M='/data/adb/modules/ts_mcp_gateway';
+var CFG_PATH=M+'/config/targets.json';
+var CFG_DIR=M+'/config';
+var SYNC_PATH=M+'/config/sync.sh';
+var NODE_BIN=M+'/native/bin/node';
+var NODE_LIB=M+'/native/lib';
+var SEP='@@SEP@@';
+var ANCHOR=13102;
+var cfg=null, editIdx=-2, probe={}, statusInfo=null;
+
+/* 一次性探测全部端口的脚本（在 proot 内跑，读 /cfg/targets.json）
+   放到这里是为了整页只需 1 次 ksu.exec 往返 */
+var PROBE_SRC=[
+'const net=require("net"),fs=require("fs");',
+'var cfg;try{cfg=JSON.parse(fs.readFileSync("/cfg/targets.json","utf8"))}catch(e){process.exit(0)}',
+'var sp=cfg.socks5Port||1080,ts=cfg.targets||[],out={},pend=ts.length;',
+'if(!pend)process.exit(0);',
+'function fin(k,v){if(out[k]!==undefined)return;out[k]=v;',
+'if(--pend===0){var a=[];for(var x in out)a.push(x+"="+out[x]);console.log("PROBE:"+a.join(","))}}',
+'ts.forEach(function(t){',
+'var t0=Date.now(),s=net.connect(sp,"127.0.0.1"),b=Buffer.alloc(0),ph=0,d=false;',
+'var T=setTimeout(function(){if(d)return;d=true;s.destroy();fin(t.local,"TIMEOUT")},2000);',
+'function F(v){if(d)return;d=true;clearTimeout(T);s.destroy();fin(t.local,v+":"+(Date.now()-t0))}',
+'s.on("error",function(){F("ERR")});',
+'s.on("close",function(){F("CLOSED")});',
+'s.on("connect",function(){s.write(Buffer.from([5,1,0]))});',
+'s.on("data",function(c){b=Buffer.concat([b,c]);',
+'if(ph===0){if(b.length<2)return;b=b.subarray(2);ph=1;',
+'var h=Buffer.from(String(t.remoteHost),"utf8"),p=Buffer.alloc(2);p.writeUInt16BE(Number(t.remotePort));',
+'s.write(Buffer.concat([Buffer.from([5,1,0,3,h.length]),h,p]))}',
+'if(ph===1){if(b.length<4)return;F(b[1]===0?"UP":"DN")}});',
+'});'
+].join('\n');
+
+var cbSeq=0;
+function run(cmd,ms){
+  return new Promise(function(res){
+    var done=false;
+    var name='kk_cb_'+(Date.now())+'_'+(cbSeq++);
+    var t=setTimeout(function(){
+      if(done)return;done=true;
+      try{delete window[name]}catch(e){}
+      res({errno:-1,stdout:'',stderr:'timeout'});
+    },ms||15000);
+    function fin(errno,out,err){
+      if(done)return;done=true;clearTimeout(t);
+      try{delete window[name]}catch(e){}
+      res({errno:errno,stdout:out||'',stderr:err||''});
+    }
+    window[name]=fin;
+    try{
+      var K=(typeof ksu!=='undefined')?ksu:window.ksu;
+      if(!K||!K.exec){fin(-2,'','no ksu bridge');return}
+      K.exec(cmd,'{}',name);
+    }catch(e){fin(-3,'',String(e))}
+  });
+}
+
+function toast(m,k){
+  var e=document.getElementById('toast');
+  e.textContent=m;e.className='toast on'+(k?' '+k:'');
+  clearTimeout(e._t);e._t=setTimeout(function(){e.className='toast'},2600);
+}
+function esc(s){return String(s==null?'':s).replace(/[&<>]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;'}[c]})}
+
+/* ============ 阶段一（轻，~50ms）：配置 + 端口状态 + 版本 ============
+   ksu.exec 是同步阻塞的，所以拆两阶段：
+     阶段一先出全部界面骨架（配置/状态/列表），
+     阶段二再补上游探测徽章（proot 冷启动较慢）。 */
+function loadCore(){
+  var sep='; echo "'+SEP+'"; ';
+  var cmd='cat '+CFG_PATH+' 2>&1'
+    +sep
+    +'netstat -tln 2>/dev/null'
+    +sep
+    +'grep ^version= '+M+'/module.prop 2>/dev/null'
+    +sep
+    +'cat /data/local/tmp/ts_mcp_multi.state 2>/dev/null'
+    +sep
+    +'D=$(date +%F); tail -n 120 /data/local/tmp/ts-mcp-module.log 2>/dev/null | grep -F "[$D " | sed -n "s/^\\[[0-9-]* \\([0-9:]*\\)\\] \\[watchdog\\] /\\1 /p" | tail -n 50'
+    +sep
+    +'cat '+M+'/config/tun.conf 2>/dev/null'
+    +sep
+    +'if [ -e '+M+'/mihomo/disabled ]; then echo MIHOMO:off; else echo MIHOMO:on; fi; ip link show mihomo0 2>/dev/null | grep -c mihomo0'
+    +sep
+    +'cat /data/local/tmp/ts_mem_status 2>/dev/null'
+    +sep
+;
+  return run(cmd,10000);
+}
+
+/* ============ 阶段二（重，proot 冷启动）：只补上游探测 ============ */
+/* 代理状态单独加载：失败不影响核心状态刷新 */
+function loadProxyState(){
+  var cmd='sh '+M+'/config/proxy.sh status 2>/dev/null; echo "'+SEP+'"; sh '+M+'/config/proxy.sh nodes 2>/dev/null | head -40; echo "'+SEP+'"; sh '+M+'/config/proxy.sh provider 2>/dev/null; echo "'+SEP+'"; cat /data/local/tmp/ts_adblock_stats 2>/dev/null; echo "'+SEP+'"; cat /data/local/tmp/ts_adb_status 2>/dev/null';
+  return run(cmd,10000).then(function(r){
+    var parts=(r.stdout||'').split(SEP);
+    var px={};
+    (parts[0]||'').trim().split('\n').forEach(function(ln){
+      var m=ln.match(/^([A-Z]+)=(.*)$/); if(m)px[m[1]]=m[2];
+    });
+    var nodes=(parts[1]||'').trim().split('\n').filter(function(x){return !!x.trim()});
+    // mihomo 自带的每 5 分钟健康检查结果
+    try{
+      var d=JSON.parse(parts[2]||'{}');
+      var list=d.proxies||[];
+      for(var i=0;i<list.length;i++){
+        var o=list[i];
+        if(!o||!o.name)continue;
+        var h=o.history&&o.history[o.history.length-1];
+        delayCache[o.name]=(h&&o.alive!==false)?(h.delay||0):0;
+      }
+    }catch(e){}
+    var ad={};
+    (parts[3]||'').trim().split('\n').forEach(function(ln){
+      var m=ln.match(/^([A-Z]+)=(.*)$/); if(m)ad[m[1]]=m[2];
+    });
+    var ab={};
+    (parts[4]||'').trim().split('\n').forEach(function(ln){
+      var m=ln.match(/^([A-Z]+)=(.*)$/); if(m)ab[m[1]]=m[2];
+    });
+    if(statusInfo){statusInfo.px=px;statusInfo.nodes=nodes;}
+    renderProxy(px,nodes);
+    renderNodes();
+    renderAd(ad);
+    renderAdb(ab);
+  }).catch(function(){});
+}
+
+function loadProbe(){
+  // 直接读服务脚本每轮写好的探活状态（只取最后一行）
+  return run('tail -n 1 /data/local/tmp/ts_probe_state.txt 2>/dev/null',5000);
+}
+
+function parseAll(r){
+  var parts=(r.stdout||'').split(SEP);
+  var cfgTxt=(parts[0]||'').trim();
+  var netTxt=parts[1]||'';
+  var verTxt=(parts[2]||'').trim();
+
+  if(!cfgTxt){
+    throw new Error('读取配置为空 (errno='+r.errno+', stderr='+(r.stderr||'none')+')');
+  }
+  if(cfgTxt.charAt(0)!=='{'){
+    throw new Error('返回非JSON (errno='+r.errno+'): '+cfgTxt.slice(0,120));
+  }
+  var o;
+  try{ o=JSON.parse(cfgTxt); }
+  catch(e){ throw new Error('JSON解析失败: '+e.message+' | 内容: '+cfgTxt.slice(0,120)); }
+
+  // 端口监听统计
+  var socksCnt=0, listenCnt=0;
+  var lines=netTxt.split('\n');
+  for(var i=0;i<lines.length;i++){
+    var ln=lines[i];
+    if(ln.indexOf('LISTEN')<0) continue;
+    var m=ln.match(/([0-9.]+):([0-9]+)\s/);
+    if(!m) continue;
+    var p=parseInt(m[2],10);
+    if(p===(o.socks5Port||1080)) socksCnt++;
+    if(p>=13100 && p<=13199) listenCnt++;
+  }
+
+  // 多目标状态：格式 "7/7:[]" 或 "6/7:[harness]"
+  var multiTxt=parts[3]||'', wdTxt=parts[4]||'';
+  var tunTxt=parts[5]||'';
+  var mhTxt=parts[6]||'';
+  var mihomoEnabled=/MIHOMO:on/.test(mhTxt);
+  var mihomoUp=((mhTxt.trim().split('\n').pop()||'')==='1');
+  var memKb=parseInt((parts[7]||'0').trim(),10)||0;
+  var px={}, nodes=[];
+
+  var tunMode='';
+  if(/TUN_MODE=userspace/.test(tunTxt))tunMode='userspace';
+  else if(/TUN_MODE=tun/.test(tunTxt))tunMode='tun';
+  var multiState=null;
+  var mt=multiTxt.trim().match(/^(\d+)\/(\d+):(.*)$/);
+  if(mt){
+    multiState={
+      ok:parseInt(mt[1],10),
+      total:parseInt(mt[2],10),
+      down:(mt[3]||'').replace(/^\[|\]$/g,'').trim()
+    };
+  }
+  // watchdog 事件（每行 "HH:MM:SS 内容"）
+  var wdEvents=[];
+  (wdTxt||'').split('\n').forEach(function(ln){
+    ln=ln.trim();
+    if(ln)wdEvents.push(ln);
+  });
+
+  return {
+    cfg:o,
+    socksListening:socksCnt>0,
+    listenCount:listenCnt,
+    version:verTxt.replace('version=','')||'?',
+    tunMode:tunMode,
+    mihomoEnabled:mihomoEnabled,
+    mihomoUp:mihomoUp,
+    memKb:memKb,
+    px:px,
+    nodes:nodes,
+    multi:multiState,
+    wdEvents:wdEvents
+  };
+}
+
+/* ============ 渲染 ============ */
+function probeBadgeInfo(local){
+  var v=probe[String(local)];
+  if(!v) return {cls:'',txt:'检测中'};
+  if(v.indexOf('UP:')===0) return {cls:'up',txt:'上游可达 '+v.slice(3)+'ms'};
+  if(v.indexOf('DN:')===0){var ms=v.slice(3);return {cls:'dn',txt:(ms&&ms!=='0')?('上游拒绝 '+ms+'ms'):'上游拒绝'};}
+  if(v==='TIMEOUT') return {cls:'dn',txt:'上游超时'};
+  if(v==='ERR') return {cls:'dn',txt:'连接失败'};
+  if(v==='CLOSED') return {cls:'dn',txt:'连接被关闭'};
+  return {cls:'',txt:'未知'};
+}
+
+function renderGlobal(){
+  if(!cfg)return;
+  var idleSec=Math.round((cfg.idleTimeoutMs||0)/1000);
+  var h='';
+  h+='<div class=tgt><div class=l1>'
+    +'<span class=name>SOCKS5</span>'
+    +'<span class=dest style="font-family:monospace;color:var(--fg)">'
+    +esc(cfg.socks5Host||'-')+':'+esc(cfg.socks5Port||'-')+'</span>'
+    +'</div><div class=l2>'
+    +'<span class=badge>tailscaled 本地入口</span>'
+    +'</div></div>';
+  h+='<div class=tgt><div class=l1>'
+    +'<span class=name>空闲超时</span>'
+    +'<span class=dest style="font-family:monospace;color:var(--fg)">'
+    +esc(idleSec)+' 秒</span>'
+    +'</div><div class=l2>'
+    +'<span class=badge>长连接 '+(idleSec>=60?(Math.floor(idleSec/60)+' 分钟无数据断开'):'无数据断开')+'</span>'
+    +'</div></div>';
+  if(cfg.healthCheckIntervalMs){
+    h+='<div class=tgt><div class=l1>'
+      +'<span class=name>健康探测</span>'
+      +'<span class=dest style="font-family:monospace;color:var(--fg)">'
+      +esc(Math.round(cfg.healthCheckIntervalMs/1000))+' 秒 / 超时 '
+      +esc(Math.round((cfg.healthCheckTimeoutMs||4000)/1000))+' 秒</span>'
+      +'</div><div class=l2><span class=badge>上游不可达时直接出状态页</span></div></div>';
+  }
+  document.getElementById('glist').innerHTML=h;
+}
+
+var _sigCfg='',_sigMulti='',_sigNodes='';
+function renderConfig(){
+  if(!cfg)return;
+  var _sig=JSON.stringify({c:cfg,p:probe});
+  if(_sig===_sigCfg)return;
+  _sigCfg=_sig;
+  renderGlobal();
+  var list=document.getElementById('list');
+  if(!cfg.targets||!cfg.targets.length){list.innerHTML='<div class=empty>暂无映射</div>';return}
+  var h='';
+  cfg.targets.forEach(function(t,i){
+    var L=(t.local===ANCHOR);
+    var b='';
+    if(L)b+='<span class=badge lock>锚点·锁定</span>';
+    if(t.injectAuth)b+='<span class=badge auth>注入Auth</span>';
+    var pi=probeBadgeInfo(t.name);
+    b+='<span class="badge '+pi.cls+'">'+esc(pi.txt)+'</span>';
+    // 自定义描述：显示在状态行最前，留空则不占位
+    var dsc=(t.desc&&t.desc.trim())?'<span class=desc>'+esc(t.desc.trim())+'</span>':'';
+    var eL=L?'<button class=\'sm\' disabled>编辑</button>':'<button class=\'sm\' onclick=\'openEdit('+i+')\'>编辑</button>';
+    var dL=L?'':'<button class=\'sm dng\' onclick=\'delTarget('+i+')\'>删除</button>';
+    h+='<div class=tgt><div class=l1>'
+      +'<span class=port>'+esc(t.local)+'</span><span class=arrow>→</span>'
+      +'<span class=dest>'+esc(t.remoteHost)+':'+esc(t.remotePort)+'</span>'
+      +'<span class=name>'+esc(t.name)+'</span><span class=ops>'+eL+dL+'</span></div>'
+      +'<div class=l2>'+dsc+b+'</div></div>';
+  });
+  list.innerHTML=h;
+}
+
+function renderMulti(){
+  var _sig=JSON.stringify(statusInfo&&statusInfo.multi)+JSON.stringify(statusInfo&&statusInfo.wdEvents);
+  if(_sig===_sigMulti)return;
+  _sigMulti=_sig;
+  var el=document.getElementById('multi');
+  var s=statusInfo;
+  // 卡片头日期
+  var dt=document.getElementById('mtDate');
+  if(dt)dt.textContent='  '+new Date().toLocaleDateString('sv-SE');
+  if(!s||!s.multi){el.innerHTML='<div class="empty">状态文件无数据</div>';return}
+  var m=s.multi;
+  var allUp=m.ok===m.total&&m.total>0;
+  var pct=m.total>0?m.ok/m.total:0;
+  var C=2*Math.PI*26;  // r=26
+  var dash=dashStr(pct,C);
+  var col=ringColor(pct);
+  var pctTxt=Math.round(pct*100)+'%';
+  // 环形进度（SVG，非 fullcss 环境也可用）
+  var h='<div class="mt">';
+  h+='<div class="mt-ring">';
+  h+='<svg width="64" height="64" viewBox="0 0 64 64">';
+  h+='<circle cx="32" cy="32" r="26" fill="none" stroke="var(--line)" stroke-width="5"/>';
+  if(m.total>0){
+    h+='<circle cx="32" cy="32" r="26" fill="none" stroke="'+col+'" stroke-width="5" stroke-linecap="round" stroke-dasharray="'+dash+'" style="transition:stroke-dasharray .6s"/>';
+  }
+  h+='</svg>';
+  h+='<div class="val" style="color:'+col+'">'+pctTxt+'</div>';
+  h+='</div>';
+  // 主状态
+  h+='<div class="mt-main">';
+  h+='<div class="mt-state" style="color:'+col+'">'+(allUp?'全部目标可达':((m.total-m.ok)+' 个目标掉线'))+'</div>';
+  // DOWN 徽章
+  if(!allUp&&m.down){
+    h+='<div class="mt-downs">';
+    m.down.split(/\s+/).forEach(function(d){
+      if(d)h+='<span class="d">'+esc(d)+'</span>';
+    });
+    h+='</div>';
+  }
+  // watchdog 事件（最近 3 条，新的在上）
+  if(s.wdEvents&&s.wdEvents.length){
+    h+='<div class="mt-evs">';
+    // 用全部日志参与聚合（否则次数/time 都只反映最后几条）
+    var evs=s.wdEvents.slice();
+    var agg={}, order=[];
+    for(var i=evs.length-1;i>=0;i--){
+      var raw=evs[i];
+      var txt=mtFmtEvent(raw);
+      var tm=raw.match(/^(\d{2}:\d{2}:\d{2})/);
+      var t=tm?tm[1]:'';
+      var day='';
+      var am=txt.match(/^无法连接到:\s+(\d+\.\d+\.\d+\.\d+:\d+)/);
+      if(am){
+        var key=am[1];
+        if(!agg[key]){
+          agg[key]={kind:'down',ip:key,time:t,day:day,cnt:0};
+          order.push(key);
+        }
+        agg[key].cnt++;
+        // 更新时间：只有遇到更晚的才覆盖 → 最终为最新一次
+        if(t && t>agg[key].time)agg[key].time=t;
+      }else{
+        var uk='__e'+i;
+        agg[uk]={kind:'evt',text:txt,time:t,day:day};
+        order.push(uk);
+      }
+    }
+    var downs=[], evts=[];
+    order.forEach(function(k){
+      var it=agg[k];
+      if(it.kind==='down')downs.push(it);
+      else evts.push(it);
+    });
+    function evRow(time,txt){
+      return '<div class="mt-ev">'
+        +(time?'<span class="t">['+time+']</span>':'')
+        +'<span class="b">'+esc(txt)+'</span></div>';
+    }
+    // 掉线目标：IP:PORT [积累重连N次]，按最新时间倒序
+    downs.sort(function(a,b){return a.time<b.time?1:(a.time>b.time?-1:0)});
+    downs.forEach(function(it){
+      h+=evRow(it.time,it.ip+' [积累重连'+it.cnt+'次]');
+    });
+    // 其他事件：最近 2 条
+    evts.slice(-2).reverse().forEach(function(it){
+      h+=evRow(it.time,it.text);
+    });
+    h+='</div>';
+  }
+  h+='</div></div>';
+  el.innerHTML=h;
+}
+function dashStr(pct,C){
+  if(pct>=1)return C+' 0';
+  return (C*pct)+' '+C;
+}
+// watchdog 单条事件格式化：
+//   输入 "HH:MM:SS 原文"
+//   输出 "[HH:MM:SS] 简短中文"
+function mtFmtEvent(raw){
+  var s=String(raw);
+  var m=s.match(/^(?:\d{2}-\d{2} )?(\d{2}:\d{2}:\d{2})\s*(.*)$/);
+  var body=m?m[2]:s;
+  // 正常：pid=14990，:1080+隧道通，state=RUNNING:14990:71386021
+  var pm=body.match(/正常：pid=(\d+)/);
+  if(pm)return '进程状态: 正常 PID＝'+pm[1];
+  // 死亡：服务进程 pid=14990 已退出/僵尸
+  var dm=body.match(/服务进程 pid=(\d+)/);
+  if(dm)return '进程状态: 异常 PID＝'+dm[1];
+  // 对端不可达：中文版「对端 IP:PORT 不可达」
+  var pmd=body.match(/对端\s+(\d+\.\d+\.\d+\.\d+):(\d+)/);
+  if(pmd)return '无法连接到: '+pmd[1]+':'+pmd[2];
+  // 英文旧版「peer IP:PORT unreachable」（历史残留日志）
+  var pme=body.match(/peer\s+(\d+\.\d+\.\d+\.\d+):(\d+)\s+unreachable/);
+  if(pme)return '无法连接到: '+pme[1]+':'+pme[2];
+  // 英文旧版「DEAD: pid=xxx dead/zombie」
+  var dem=body.match(/pid=(\d+).*dead\/zombie/);
+  if(dem)return '进程状态: 异常 PID＝'+dem[1];
+  // 端口在但握手失败
+  if(/握手失败/.test(body))return '端口异常: SOCKS5 握手失败';
+  // 未监听
+  var nm=body.match(/端口 :(\d+) 未监听/);
+  if(nm)return '端口状态: :'+nm[1]+' 未监听';
+  // ===== 英文历史事件全量中文化 =====
+  var x;
+  // RESTART ready in 5s (pid=123)
+  if((x=body.match(/RESTART ready in (\d+)s.*pid=(\d+)/)))
+    return '重启就绪,耗时'+x[1]+'秒(进程'+x[2]+')';
+  // RESTART: spawned ..., settling 30s
+  if((x=body.match(/RESTART: spawned.*?, settling (\d+)s/)))
+    return '已拉起服务,等待'+x[1]+'秒';
+  // RESTART: spawned ..., wait up to 30s
+  if((x=body.match(/RESTART: spawned.*?, wait up to (\d+)s/)))
+    return '已拉起服务,最多等待'+x[1]+'秒';
+  // restart ok, next allowed in 60s (level=1)
+  if((x=body.match(/restart ok, next allowed in (\d+)s.*level=(\d+)/)))
+    return '重启成功,'+x[1]+'秒后可再次尝试(等级'+x[2]+')';
+  // stable 必须先判（其文本里也含 "restart backoff reset"，否则会被后一条吞掉）
+  if((x=body.match(/stable (\d+) rounds.*level=(\d+)/)))
+    return '稳定'+x[1]+'轮,重启退避已重置(等级'+x[2]+')';
+  if((x=body.match(/stable (\d+)s since last fault.*level=(\d+)/)))
+    return '已稳定'+x[1]+'秒,重启退避已重置(等级'+x[2]+')';
+  if((x=body.match(/restart backoff reset.*level=(\d+)/)))
+    return '重启退避机制已重置(等级'+x[1]+')';
+  // restart deferred (warming up, round=1)
+  if((x=body.match(/restart deferred.*round=(\d+)/)))
+    return '重启延后(预热中,第'+x[1]+'轮)';
+  // recovered after 1 fail(s)
+  if((x=body.match(/recovered after (\d+) fail/)))
+    return '已恢复(此前'+x[1]+'次失败)';
+  // DEGRADED x3: pid=1 alive but :1080 not LISTEN (...)
+  if((x=body.match(/DEGRADED x(\d+): pid=(\d+).*?:(\d+) not LISTEN/)))
+    return '进程降级: 连续'+x[1]+'次,端口:'+x[3]+'未监听(进程'+x[2]+')';
+  // DEGRADED x3: pid=1, :1080 up but socks5 handshake failed (...)
+  if((x=body.match(/DEGRADED x(\d+): pid=(\d+).*?:.*?handshake failed/)))
+    return '进程降级: 连续'+x[1]+'次,SOCKS5握手失败(进程'+x[2]+')';
+  // OK: pid=1, :1080+tunnel ok, state=RUNNING:...
+  if((x=body.match(/OK: pid=(\d+)/)))
+    return '进程状态: 正常 PID＝'+x[1];
+  return body;
+}
+// 计算某事件的「已尝试:[n/m]」——从历史里数同因出现的序号
+function mtRetryHint(raw, events){
+  // 当前 watchdog 实际只探测 1 次/轮，m 固定 5（与 socks5Alive 重试相关）
+  // 这里给出序号：本条是最近一次连续同因里的第几条
+  var m=raw.match(/^(\d{2}:\d{2}:\d{2})/);
+  if(!m)return '';
+  var t=m[1];
+  var same=0;
+  for(var i=0;i<events.length;i++){
+    if(events[i].indexOf(t)>=0){ same=events.length-i; break; }
+  }
+  // 序号=本轮连续报的第几条；总数固定 5（proxy 内部重试上限）
+  return '[n/5]';
+}
+function ringColor(pct){
+  if(pct>=1)return 'var(--ok)';
+  if(pct>=0.8)return 'var(--warn)';
+  return 'var(--bad)';
+}
+
+function renderStatus(){
+  var s=statusInfo;
+  if(!s)return;
+  var socks=s.socksListening;
+  var listenCnt=s.listenCount;
+  var expect=(cfg&&cfg.targets)?cfg.targets.length:0;
+  var sp=(cfg&&cfg.socks5Port)||1080;
+  var portTotal=listenCnt+(socks?1:0);
+  var memMb=Math.round((s.memKb||0)/1024);
+  var h='';
+  h+='<div class=row><span class="dot '+(socks?'ok':'bad')+'"></span><span class=k>通道状态</span><span class=v>'+sp+' · Tailscaled · '+(socks?'运行中':'已停止')+'</span></div>';
+  h+='<div class=row><span class="dot '+(listenCnt>0?'ok':'bad')+'"></span><span class=k>端口状态</span><span class=v>'+portTotal+'/'+expect+' '+(listenCnt>0?'运行中':'未运行')+'</span></div>';
+  h+='<div class=row><span class="dot ok"></span><span class=k>映射数量</span><span class=v>'+esc(expect)+' 个</span></div>';
+  h+='<div class=row><span class="dot '+(memMb>0?'ok':'warn')+'"></span><span class=k>内存占用</span><span class=v>'+memMb+' MB</span></div>';
+  document.getElementById('status').innerHTML=h;
+  document.getElementById('modver').textContent='模块版本 '+s.version;
+  renderTun(s.tunMode);
+  renderMihomo(s.mihomoEnabled, s.mihomoUp);
+  renderProxy(s.px, s.nodes);
+  renderNodes();
+  renderMulti();
+}
+
+/* ============ TUN 网卡开关（v6.2 实验性） ============ */
+function renderTun(mode){
+  var el=document.getElementById('tunState'),btn=document.getElementById('tunBtn');
+  if(!el)return;
+  if(mode==='tun'){
+    el.textContent='TUN 网卡（实验性）';
+    el.style.color='var(--warn,#b26a00)';
+    if(btn)btn.textContent='切回 userspace';
+  }else if(mode==='userspace'){
+    el.textContent='进程内 SOCKS5（默认）';
+    el.style.color='var(--dim)';
+    if(btn)btn.textContent='启用 TUN';
+  }else{
+    el.textContent='读取中';
+  }
+}
+function renderMihomo(enabled,up){
+  var el=document.getElementById('mihomoState'),btn=document.getElementById('mihomoBtn');
+  if(!el)return;
+  if(!enabled){el.textContent='已关闭';el.style.color='var(--dim)';if(btn)btn.textContent='启用';}
+  else if(up){el.textContent='运行中（100.x 可直连）';el.style.color='var(--ok,#0a7d32)';if(btn)btn.textContent='关闭';}
+  else {el.textContent='已启用但未运行';el.style.color='var(--warn,#b26a00)';if(btn)btn.textContent='重启';}
+}
+function toggleMihomo(){
+  var running=!!(statusInfo&&statusInfo.mihomoEnabled&&statusInfo.mihomoUp);
+  var next=running?'off':'on';
+  var msg=running
+    ? '关闭系统直连会停止 mihomo 并移除 100.64/10 路由，浏览器将无法直连 100.x。\n\n继续？'
+    : '启用系统直连会启动 mihomo（root tun），只接管 100.64.0.0/10，其它流量不受影响。\n\n注意：不要同时开 FlClash 等 VPN，路由会冲突。\n\n继续？';
+  if(!confirm(msg))return;
+  toast('处理中…');
+  run('sh '+SYNC_PATH+' --mihomo='+next,30000).then(function(r){
+    var out=(r.stdout||'')+(r.stderr||'');
+    var ok=out.indexOf('__MIHOMO_OK__')>=0;
+    toast(ok?('已'+(next==='on'?'启用':'关闭')+'系统直连'):('结果: '+out.slice(0,100)), ok?'ok':'bad');
+    setTimeout(refresh,1200);
+  });
+}
+
+function toggleTun(){
+  var cur=(statusInfo&&statusInfo.tunMode)||'userspace';
+  var next=(cur==='tun')?'off':'on';
+  var msg=(next==='on')
+    ? '启用 TUN 会创建 tailscale0 网卡并重启整个服务，连接会断开约 30 秒。\n\n注意：本机 Android 的 netd fwmark 规则可能拦掉 TUN 模式的控制平面（实测会显示未登录），失败请切回 userspace。\n\n继续？'
+    : '切回 userspace 会重启整个服务，连接会断开约 30 秒。\n\n继续？';
+  if(!confirm(msg))return;
+  toast('切换中，请稍候…');
+  run('sh '+SYNC_PATH+' --tun='+next,60000).then(function(r){
+    var out=(r.stdout||'')+(r.stderr||'');
+    var ok=out.indexOf('__TUN_OK__')>=0;
+    toast(ok?('已切换为 '+next+', 正在刷新'):('切换结果: '+out.slice(0,100)), ok?'ok':'bad');
+    setTimeout(refresh,2500);
+  });
+}
+
+/* ============ 代理页（v6.4） ============ */
+var delayCache={},delayTs=0;
+function renderAd(ad){
+  var r=document.getElementById('adRules');
+  if(!r)return;
+  r.textContent=(ad.RULES||'0')+' 条';
+  document.getElementById('adBlocked').textContent=(ad.BLOCKED||'0')+' 条';
+  document.getElementById('adEscaped').textContent='总数:'+(ad.ESCAPED||'0')+' / 已同步:'+(ad.SYNCED||'0');
+}
+function syncEscaped(){
+  if(!confirm('把待审核的逃逸域名写入拦截规则并重启 mihomo？断网约 10 秒。\n\n建议先确认这些域名确实是广告。'))return;
+  toast('同步中…');
+  run('sh '+M+'/config/proxy.sh escaped-sync',150000).then(function(r){
+    var out=(r.stdout||'');
+    var ok=out.indexOf('__SYNCED_')>=0;
+    var np=out.indexOf('__NO_PENDING__')>=0;
+    if(np)toast('没有待审核的逃逸域名','bad');
+    else toast(ok?'已同步入规则':'同步失败', ok?'ok':'bad');
+    setTimeout(function(){loadProxyState();},1500);
+  }).catch(function(){toast('同步失败','bad')});
+}
+function renderAdb(a){
+  var el=document.getElementById('adbState');
+  if(!el)return;
+  var t={connected:'已连接',disconnected:'已断开',nolan:'无可用局域网'}[a.ADB]||'读取中';
+  el.textContent=t+(a.SSID?(' · '+a.SSID):'');
+  el.style.color=(a.ADB==='connected')?'var(--ok,#0a7d32)':(a.ADB==='disconnected'?'var(--warn,#b26a00)':'var(--dim,#666)');
+  var c=document.getElementById('adbWifiCount');
+  if(c)c.textContent=(a.COUNT||'0')+' 个 WiFi';
+}
+function showWifiList(){
+  run('cat '+M+'/config/adb_wifi.conf 2>/dev/null',5000).then(function(r){
+    var list=(r.stdout||'').trim().split('\n').filter(function(x){return !!x.trim()});
+    var el=document.getElementById('wifiList');
+    if(el)el.innerHTML=list.length?list.map(function(s){return '<div>· '+esc(s)+'</div>'}).join(''):'<div style="color:var(--dim,#666)">暂无授权记录</div>';
+    document.getElementById('wmask').className='mask on';
+  }).catch(function(){});
+}
+function closeWifiList(){document.getElementById('wmask').className='mask';}
+function renderProxy(px,nodes){
+  px=px||{};
+  var el=document.getElementById('proxyModeTxt');
+  if(!el)return;
+  var m=px.MODE||'rule';
+  var TXT={tailscale:'仅 Tailscale',rule:'规则模式',global:'全局代理',direct:'直连模式'};
+  el.textContent=TXT[m]||m;
+  var bd=document.getElementById('proxyBadge');
+  if(bd){bd.textContent=(m==='tailscale')?'仅 100.x':((px.SUB==='1')?'接管系统 · '+px.NODES+' 节点':'接管系统 · 无订阅');}
+  var bs=document.querySelectorAll('.pmsel');
+  for(var i=0;i<bs.length;i++)bs[i].classList.toggle('on',bs[i].getAttribute('data-mode')===m);
+  var us=document.getElementById('subUrlShow');
+  if(us)us.textContent=px.URL||'未配置';
+  var st=document.getElementById('subState');
+  if(st)st.textContent=(px.SUB==='1'?('已配置 · '+px.NODES+' 个节点'+(px.UPDATED?' · '+px.UPDATED:'')):'未配置');
+  var gs=document.getElementById('geoState');
+  if(gs)gs.textContent=(px.GEOX==='1'?'已就绪':'缺失（更新后可用）');
+}
+function renderNodes(){
+  if(!statusInfo)return;
+  var nodes=statusInfo.nodes||[];
+  var _sig=JSON.stringify(nodes)+JSON.stringify(delayCache);
+  if(_sig===_sigNodes)return;
+  _sigNodes=_sig;
+  var nl=document.getElementById('nodeList');
+  if(!nl)return;
+  var nc=document.getElementById('nodeCount');
+  if(nc)nc.textContent=nodes.length?('· '+nodes.length+' 个'):'';
+  if(!nodes.length){nl.innerHTML='<div class="empty">无节点，去「设置」里填订阅地址</div>';return}
+  var hasDl=Object.keys(delayCache).length>0;
+  // 按延迟升序排列，超时/未知排最后（保持原顺序）
+  var sorted=nodes.slice();
+  sorted.sort(function(a,b){
+    var da=delayCache[a], db=delayCache[b];
+    var va=(da&&da>0)?da:Number.MAX_SAFE_INTEGER;
+    var vb=(db&&db>0)?db:Number.MAX_SAFE_INTEGER;
+    return va-vb;
+  });
+  nl.innerHTML=sorted.map(function(n,i){
+    var d=delayCache[n];
+    var t=(d!==undefined)?(d>0?d+' ms':'超时'):(hasDl?'超时':'');
+    var cls=(d>0?'up':(d!==undefined||hasDl?'dn':''));
+    return '<div class="tgt"><div class="l1"><span class="name" style="font-size:14px;word-break:break-all">'+esc(n)+'</span>'+(t?'<span class="badge '+cls+'">'+t+'</span>':'')+'</div><div class="l2"><button class="sm" data-test="'+i+'">测速</button></div></div>';
+  }).join('');
+  nl.onclick=function(e){
+    var b=e.target.closest?e.target.closest('[data-test]'):null;
+    if(!b)return;
+    var idx=parseInt(b.getAttribute('data-test'),10);
+    if(!isNaN(idx)&&sorted[idx])testOne(sorted[idx]);
+  };
+}
+function testOne(name){
+  toast('已触发整组测速，约 6 秒后刷新…');
+  triggerHealthcheck(function(){
+    var d=delayCache[name]||0;
+    toast(d>0?('延迟 '+d+' ms'):'超时/不可用', d>0?'ok':'bad');
+  });
+}
+function testAll(){
+  toast('已触发整组测速，约 6 秒后刷新…');
+  triggerHealthcheck(function(){
+    toast('测速结果已更新','ok');
+  });
+}
+function setProxyMode(m){
+  var txt={
+    tailscale:'仅 Tailscale：只接管 100.x，系统其它流量不碰。',
+    rule:'规则模式：订阅规则 + 国内直连，其余走订阅节点。',
+    global:'全局代理：除本地/100.x 外全部走订阅节点。',
+    direct:'直连模式：除 100.x 外全部直连。'
+  }[m]||m;
+  if(!confirm('切换到「'+txt+'」\n重启 mihomo 期间断网约 10 秒。\n\n继续？'))return;
+  toast('切换中…');
+  run('sh '+M+'/config/proxy.sh mode '+m,60000).then(function(r){
+    var out=(r.stdout||'')+(r.stderr||'');
+    var ok=out.indexOf('mihomo ready')>=0;
+    toast(ok?'已切换':'结果: '+out.slice(0,90), ok?'ok':'bad');
+    setTimeout(refresh,1500);
+  });
+}
+function openSubEdit(){
+  var u=(statusInfo&&statusInfo.px&&statusInfo.px.URL)||'';
+  document.getElementById('sSubUrl').value=u;
+  document.getElementById('smask').className='mask on';
+}
+function closeSubEdit(){document.getElementById('smask').className='mask';}
+function applySubEdit(){
+  var u=(document.getElementById('sSubUrl').value||'').trim();
+  if(!u)return toast('请填订阅地址','bad');
+  closeSubEdit();
+  toast('更新中…');
+  run('sh '+M+'/config/proxy.sh sub "'+u.replace(/"/g,'')+'"',90000).then(function(r){
+    var out=(r.stdout||'')+(r.stderr||'');
+    var ok=out.indexOf('mihomo ready')>=0;
+    toast(ok?'订阅已更新':'结果: '+out.slice(0,90), ok?'ok':'bad');
+    setTimeout(refresh,1500);
+  });
+}
+function saveSub(){
+  var u=(document.getElementById('subUrl').value||'').trim();
+  if(!u)return toast('请填订阅地址','bad');
+  if(!confirm('保存订阅并立即更新？会重启 mihomo。'))return;
+  toast('更新中…');
+  run('sh '+M+'/config/proxy.sh sub "'+u.replace(/"/g,'')+'"',90000).then(function(r){
+    var out=(r.stdout||'')+(r.stderr||'');
+    var ok=out.indexOf('mihomo ready')>=0;
+    toast(ok?'订阅已更新':'结果: '+out.slice(0,90), ok?'ok':'bad');
+    setTimeout(refresh,1500);
+  });
+}
+function updateSub(){
+  if(!confirm('从订阅地址重新拉取节点？会重启 mihomo。'))return;
+  toast('更新中…');
+  run('sh '+M+'/config/proxy.sh update',90000).then(function(r){
+    var out=(r.stdout||'')+(r.stderr||'');
+    var ok=out.indexOf('mihomo ready')>=0;
+    toast(ok?'订阅已更新':'结果: '+out.slice(0,90), ok?'ok':'bad');
+    setTimeout(refresh,1500);
+  });
+}
+function maybeProbe(){
+  return loadProbe().then(function(pr){
+    var pm={};
+    var mm=(pr.stdout||'').match(/PROBE:([^\n]*)/);
+    if(mm){
+      mm[1].split(',').forEach(function(kv){
+        var pp=kv.split('=');
+        if(pp.length===2 && pp[0]) pm[pp[0]]=pp[1];
+      });
+    }
+    probe=pm;
+  }).catch(function(){});
+}
+
+var refreshBusy=false;
+function refresh(){
+  if(refreshBusy)return Promise.resolve();
+  refreshBusy=true;
+  // 兜底：即使某个子任务异常，30s 后也解除忙状态，避免页面永久不刷新
+  setTimeout(function(){refreshBusy=false;},30000);
+  return loadCore().then(function(r){
+    var d=parseAll(r);
+    cfg=d.cfg;
+    // 保留上一轮探测结果：自动刷新时不闪回「检测中」，拿到新结果再整体替换
+    statusInfo=d;
+    renderConfig();
+    renderStatus();
+    // 代理状态独立加载，失败不影响主刷新
+    loadProxyState();
+    // 首屏已出，再补上游探测（节流 120s，避免每次刷新都起 node）
+    return maybeProbe().then(function(){
+      renderConfig();
+    }).catch(function(){});
+  }).catch(function(e){
+    var msg=e.message||String(e);
+    toast(msg,'bad');
+    document.getElementById('list').innerHTML='<div class=empty style="color:var(--bad)">'+esc(msg)+'</div>';
+    document.getElementById('status').innerHTML='<div class=empty style="color:var(--bad)">读取失败</div>';
+  }).then(function(){refreshBusy=false;},function(){refreshBusy=false;});
+}
+
+function openEdit(idx){
+  editIdx=(idx===undefined)?-1:idx;
+  var t=editIdx>=0?cfg.targets[editIdx]:null;
+  document.getElementById('mTitle').textContent=t?'编辑映射':'新增映射';
+  document.getElementById('fLocal').value=t?t.local:'';
+  document.getElementById('fRHost').value=t?t.remoteHost:'';
+  document.getElementById('fRPort').value=t?t.remotePort:'';
+  document.getElementById('fName').value=t?t.name:'';
+  document.getElementById('fDesc').value=(t&&t.desc)?t.desc:'';
+  var v=(t&&t.probeType)||'';
+  document.getElementById('fProbe').value=['auto','http','tcp'].indexOf(v)>=0?v:'auto';
+  document.getElementById('fAuth').value=(t&&t.injectAuth)?t.injectAuth:'';
+  document.getElementById('mask').className='mask on';
+}
+function closeEdit(){document.getElementById('mask').className='mask';editIdx=-2;}
+
+function applyEdit(){
+  var local=parseInt(document.getElementById('fLocal').value,10);
+  var rh=document.getElementById('fRHost').value.trim();
+  var rp=parseInt(document.getElementById('fRPort').value,10);
+  var nm=document.getElementById('fName').value.trim();
+  var au=document.getElementById('fAuth').value.trim();
+  if(!(local>=1&&local<=65535))return toast('本地端口无效','bad');
+  if(!rh)return toast('目标主机不能为空','bad');
+  if(/[\s\x00-\x1f\x7f"'<>&]/.test(rh))return toast('主机不能含空白/引号/尖括号/控制字符','bad');
+  if(!(rp>=1&&rp<=65535))return toast('目标端口无效','bad');
+  if(!/^[a-z0-9][a-z0-9-]{0,31}$/.test(nm))return toast('名称格式不对','bad');
+  if(editIdx===-1&&local===ANCHOR)return toast(ANCHOR+' 是锚点端口','bad');
+  var dup=false;
+  cfg.targets.forEach(function(t,i){if(i!==editIdx&&t.local===local)dup=true});
+  if(dup)return toast('端口 '+local+' 已存在','bad');
+  if(local===cfg.socks5Port)return toast('本地端口不能与 SOCKS5 端口相同','bad');
+  if(rh.length>255)return toast('目标主机过长（最多 255）','bad');
+  if(au && /[\r\n]/.test(au))return toast('Authorization 不能含换行（会被 HTTP 头注入）','bad');
+  if(au && au.length>1024)return toast('Authorization 过长（最多 1024 字符）','bad');
+  var o={local:local,remoteHost:rh,remotePort:rp,name:nm};
+  if(au)o.injectAuth=au;
+  var pt=document.getElementById('fProbe').value;
+  if(pt)o.probeType=pt;
+  var ds=document.getElementById('fDesc').value.trim();
+  if(ds)o.desc=ds;
+  if(editIdx===-1)cfg.targets.push(o);else cfg.targets[editIdx]=o;
+  renderConfig();closeEdit();save();
+}
+
+function delTarget(idx){
+  var t=cfg.targets[idx];
+  if(t.local===ANCHOR)return toast('锚点端口不可删除','bad');
+  if(!confirm('删除 '+t.local+' → '+t.remoteHost+':'+t.remotePort+' ?'))return;
+  cfg.targets.splice(idx,1);renderConfig();save();
+}
+
+function openGlobalEdit(){
+  if(!cfg)return toast('配置未加载','bad');
+  document.getElementById('gfHost').value=cfg.socks5Host||'';
+  document.getElementById('gfPort').value=cfg.socks5Port||'';
+  document.getElementById('gfIdle').value=Math.round((cfg.idleTimeoutMs||0)/1000)||'';
+  document.getElementById('gfHInt').value=cfg.healthCheckIntervalMs?Math.round(cfg.healthCheckIntervalMs/1000):'';
+  document.getElementById('gfHTo').value=cfg.healthCheckTimeoutMs?Math.round(cfg.healthCheckTimeoutMs/1000):'';
+  document.getElementById('gmask').className='mask on';
+}
+function closeGlobalEdit(){document.getElementById('gmask').className='mask'}
+
+function applyGlobalEdit(){
+  var host=document.getElementById('gfHost').value.trim();
+  var port=parseInt(document.getElementById('gfPort').value,10);
+  var idle=parseInt(document.getElementById('gfIdle').value,10);
+  var hInt=parseInt(document.getElementById('gfHInt').value,10);
+  var hTo=parseInt(document.getElementById('gfHTo').value,10);
+  if(!host)return toast('SOCKS5 主机不能为空','bad');
+  if(!(port>=1&&port<=65535))return toast('SOCKS5 端口无效','bad');
+  if(!(idle>=1))return toast('空闲超时至少 1 秒','bad');
+  if(idle>86400)return toast('空闲超时最多 24 小时（86400 秒）','bad');
+  var portClash=false;
+  if(cfg.targets)cfg.targets.forEach(function(t){if(t.local===port)portClash=true});
+  if(portClash)return toast('SOCKS5 端口与现有映射端口冲突','bad');
+  if(document.getElementById('gfHInt').value.trim() && !(hInt>=5&&hInt<=600))return toast('探测间隔需在 5~600 秒','bad');
+  if(document.getElementById('gfHTo').value.trim() && !(hTo>=1&&hTo<=30))return toast('探测超时需在 1~30 秒','bad');
+  cfg.socks5Host=host;
+  cfg.socks5Port=port;
+  cfg.idleTimeoutMs=idle*1000;
+  if(document.getElementById('gfHInt').value.trim()) cfg.healthCheckIntervalMs=hInt*1000;
+  else delete cfg.healthCheckIntervalMs;
+  if(document.getElementById('gfHTo').value.trim()) cfg.healthCheckTimeoutMs=hTo*1000;
+  else delete cfg.healthCheckTimeoutMs;
+  renderGlobal();
+  closeGlobalEdit();
+  toast('已修改，点保存生效');
+}
+
+var saving=false;
+function save(){
+  if(saving)return toast('正在保存，请稍候…','bad');
+  if(!cfg)return toast('配置未加载','bad');
+  if(typeof cfg.socks5Host!=='string'||!cfg.socks5Host)return toast('SOCKS5 主机不能为空','bad');
+  if(!(cfg.socks5Port>=1&&cfg.socks5Port<=65535))return toast('SOCKS5 端口无效','bad');
+  if(!(cfg.idleTimeoutMs>=1000&&cfg.idleTimeoutMs<=86400000))return toast('空闲超时需在 1 秒~24 小时之间','bad');
+  var has=false, portClash=false;
+  cfg.targets.forEach(function(t){
+    if(t.local===ANCHOR)has=true;
+    if(t.local===cfg.socks5Port)portClash=true;
+  });
+  if(!has)return toast('缺少锚点端口 '+ANCHOR,'bad');
+  if(portClash)return toast('映射端口与 SOCKS5 端口冲突','bad');
+
+  var json=JSON.stringify(cfg,null,2);
+  var b64=btoa(unescape(encodeURIComponent(json)));
+  // 预检：整份配置走单条 echo 传给 shell，过大可能触发 ARG_MAX
+  if(b64.length>60000)return toast('配置过大（'+Math.round(b64.length/1024)+'KB），请精简 Authorization','bad');
+  // 关键：先写临时文件 → 跑 sync.sh 校验 → 只有校验+部署都成功，才让 sync.sh 原子覆盖原文件。
+  // 不能让 base64 -d 直接写 CFG_PATH，否则校验失败时坏配置已经落盘，下次开机被 service.sh 部署 → proxy FATAL。
+  var tmp=CFG_PATH+'.new';
+  var cmd='echo '+b64+' | base64 -d > '+tmp
+    +' && sh '+SYNC_PATH+' --restart --from-tmp='+tmp+' && echo __OK__';
+
+  saving=true;
+  toast('应用中…');
+  run(cmd,90000).then(function(r){
+    saving=false;
+    var o=(r.stdout||'')+(r.stderr||'');
+    if(o.indexOf('__OK__')!==-1){
+      toast('已保存，proxy 约 30 秒内重启','ok');
+      setTimeout(refresh,20000);
+    }else{
+      toast('保存失败，原配置未改动','bad');
+      showOut(o);
+    }
+  }).catch(function(e){
+    saving=false;
+    toast('保存异常','bad');
+    showOut(String(e));
+  });
+}
+
+function restartProxy(){
+  if(!confirm('重启 proxy？约 30 秒恢复。'))return;
+  // 必须复用 sync.sh 的杀进程逻辑：proxy.pid 记的是 proot 父进程，
+  // 真正监听端口的是子进程，只杀父会留孤儿导致新配置不生效。
+  var cmd='sh '+SYNC_PATH+' --restart-only && echo __KILLED__';
+  toast('重启中…');
+  run(cmd,30000).then(function(r){
+    if((r.stdout||'').indexOf('__KILLED__')!==-1){toast('已发送重启信号','ok');setTimeout(refresh,20000)}
+    else toast('操作失败','bad');
+  });
+}
+
+var logRows=[];
+function showLog(){
+  var el=document.getElementById('log');
+  if(!el)return;
+  if(el.style.display!=='none'){el.style.display='none';return}
+  el.style.display='block';el.textContent='加载中…';
+  run('sh '+M+'/config/proxy.sh logstat 2>/dev/null; echo "__LS__"; tail -n 30 /data/local/tmp/ts-mcp-service.log 2>/dev/null',15000).then(function(r){
+    var parts=(r.stdout||'').split('__LS__');
+    logRows=(parts[0]||'').trim().split('\n').filter(function(x){return x.trim()}).map(function(l){
+      var a=l.split('|');
+      return {n:a[0],s:parseInt(a[1]||'0',10)||0,f:a[2]||''};
+    });
+    var total=0;
+    for(var i=0;i<logRows.length;i++)total+=logRows[i].s;
+    el.textContent='累计日志: '+(total/1048576).toFixed(2)+' MB\n----------\n'+(parts[1]||'(空)');
+  }).catch(function(){el.textContent='读取失败'});
+}
+function openLogClear(){
+  var rows=logRows||[];
+  var h='';
+  for(var i=0;i<rows.length;i++){
+    h+='<label style="display:block;padding:3px 0"><input type="checkbox" class="lcl" value="'+esc(rows[i].n)+'" checked> '+esc(rows[i].n)+' <span style="color:var(--dim,#666)">('+(rows[i].s/1024).toFixed(0)+' KB)</span></label>';
+  }
+  document.getElementById('logList').innerHTML=h||'<div style="color:var(--dim,#666)">暂无日志</div>';
+  document.getElementById('lmask').className='mask on';
+}
+function closeLogClear(){document.getElementById('lmask').className='mask';}
+function doLogClear(){
+  var sel=[],cbs=document.querySelectorAll('.lcl');
+  for(var i=0;i<cbs.length;i++){if(cbs[i].checked)sel.push(cbs[i].value)}
+  if(!sel.length)return toast('未选择日志','bad');
+  if(!confirm('清理选中的 '+sel.length+' 类日志？清理后不可恢复。'))return;
+  run('sh '+M+'/config/proxy.sh logclear '+sel.join(','),15000).then(function(r){
+    toast('已清理','ok');closeLogClear();
+    setTimeout(function(){var el=document.getElementById('log');if(el)el.style.display='none';showLog();},400);
+  }).catch(function(){toast('清理失败','bad')});
+}
+function showOut(t){var el=document.getElementById('log');el.style.display='block';el.textContent=t}
+
+function exportCfg(){
+  if(!cfg)return toast('配置未加载','bad');
+  var el=document.getElementById('io');
+  el.style.display='block';el.textContent=JSON.stringify(cfg,null,2);
+  toast('长按可复制','ok');
+}
+function importCfg(){
+  var f=document.getElementById('importFile');
+  if(f)f.click();else toast('文件选择不可用','bad');
+}
+function checkImportedConfig(o){
+  if(!o||!Array.isArray(o.targets)||!o.targets.length)return '结构不对';
+  if(typeof o.socks5Host!=='string'||!o.socks5Host)return 'socks5Host 无效';
+  if(!Number.isInteger(o.socks5Port)||o.socks5Port<1||o.socks5Port>65535)return 'socks5Port 无效（需整数）';
+  if(!Number.isInteger(o.idleTimeoutMs)||o.idleTimeoutMs<1000||o.idleTimeoutMs>86400000)return 'idleTimeoutMs 无效（需整数，1秒~24小时）';
+  if(o.healthCheckIntervalMs!==undefined && (!Number.isInteger(o.healthCheckIntervalMs)||o.healthCheckIntervalMs<5000||o.healthCheckIntervalMs>600000))return 'healthCheckIntervalMs 无效（需整数，5~600秒）';
+  if(o.healthCheckTimeoutMs!==undefined && (!Number.isInteger(o.healthCheckTimeoutMs)||o.healthCheckTimeoutMs<500||o.healthCheckTimeoutMs>30000))return 'healthCheckTimeoutMs 无效（需整数，0.5~30秒）';
+  if(o.showUpstream!==undefined && typeof o.showUpstream!=='boolean')return 'showUpstream 需为布尔值';
+  var seen={},hasAnchor=false;
+  for(var i=0;i<o.targets.length;i++){
+    var t=o.targets[i];
+    if(!t||typeof t!=='object'||Array.isArray(t))return '第'+(i+1)+'项不是对象';
+    if(!Number.isInteger(t.local)||t.local<1||t.local>65535)return '第'+(i+1)+'项本地端口无效（需整数）';
+    if(t.local===o.socks5Port)return '第'+(i+1)+'项本地端口与 SOCKS5 端口冲突';
+    if(typeof t.remoteHost!=='string'||!t.remoteHost||t.remoteHost.length>255)return '第'+(i+1)+'项目标主机无效';
+    if(/[\s\x00-\x1f\x7f"'<>&]/.test(t.remoteHost))return '第'+(i+1)+'项主机含空白/引号/尖括号/控制字符';
+    if(!Number.isInteger(t.remotePort)||t.remotePort<1||t.remotePort>65535)return '第'+(i+1)+'项目标端口无效（需整数）';
+    if(typeof t.name!=='string'||!/^[a-z0-9][a-z0-9-]{0,31}$/.test(t.name))return '第'+(i+1)+'项名称格式不对';
+    if(seen[t.local])return '端口 '+t.local+' 重复';
+    seen[t.local]=1;
+    if(t.injectAuth!==undefined&&t.injectAuth!==null&&t.injectAuth!==''){
+      if(typeof t.injectAuth!=='string')return '第'+(i+1)+'项 injectAuth 类型错误';
+      if(/[\r\n]/.test(t.injectAuth))return '第'+(i+1)+'项 injectAuth 含换行';
+      if(t.injectAuth.length>1024)return '第'+(i+1)+'项 injectAuth 过长';
+    }
+    if(t.local===ANCHOR)hasAnchor=true;
+  }
+  if(!hasAnchor)return '缺少锚点端口 '+ANCHOR;
+  return null;
+}
+function handleImportFile(ev){
+  var f=ev.target.files&&ev.target.files[0];
+  if(!f)return;
+  var rd=new FileReader();
+  rd.onload=function(){
+    var o;
+    try{o=JSON.parse(rd.result)}catch(e){toast('JSON 解析失败','bad');ev.target.value='';return}
+    var err=checkImportedConfig(o);
+    if(err){toast(err,'bad');ev.target.value='';return}
+    cfg=o;renderConfig();save();
+    ev.target.value='';
+  };
+  rd.onerror=function(){toast('读取文件失败','bad')};
+  rd.readAsText(f);
+}
+
+function bootCheck(){
+  var K=(typeof ksu!=='undefined')?ksu:window.ksu;
+  if(!K){
+    document.getElementById('modver').textContent='未检测到 KernelSU bridge';
+    document.getElementById('status').innerHTML='<div class=empty style="color:var(--bad)">请通过 KernelSU Manager 打开本页面（直接浏览器访问无 bridge）</div>';
+    document.getElementById('list').innerHTML='<div class=empty>—</div>';
+    return false;
+  }
+  if(typeof K.exec!=='function'){
+    document.getElementById('modver').textContent='ksu.exec 不可用';
+    document.getElementById('status').innerHTML='<div class=empty style="color:var(--bad)">bridge 存在但缺少 exec 方法</div>';
+    return false;
+  }
+  return true;
+}
+
+/* ksu.exec 是同步阻塞的：若在脚本解析阶段就调用 refresh()，
+   会阻塞 WebView 首帧绘制 → 用户看到 1~2 秒白屏。
+   必须等首帧真正绘制完（requestAnimationFrame 两跳）+ 留一帧余量再取数据。 */
+function goPage(p){
+  ['home','map','proxy','set','nodes'].forEach(function(x){
+    var el=document.getElementById('page-'+x);
+    if(el)el.style.display=(x===p?'':'none');
+  });
+  var bs=document.querySelectorAll('#nav button');
+  for(var i=0;i<bs.length;i++)bs[i].classList.toggle('on',bs[i].getAttribute('data-p')===p);
+  try{window.scrollTo(0,0)}catch(e){}
+}
+function updateGeox(){
+  if(!confirm('从 meta-rules-dat 更新 Geo 资源？后台执行，约 1 分钟，完成前请勿关闭页面。\n\n继续？'))return;
+  toast('已开始更新 Geo 资源…');
+  run('sh '+M+'/config/proxy.sh geox-bg',6000).then(function(){
+    toast('更新中，约 1 分钟后生效','ok');
+    setTimeout(function(){refresh();},60000);
+  }).catch(function(){toast('启动失败','bad')});
+}
+function bootStart(){
+  if(!bootCheck())return;
+  var go=function(){
+    var bs=document.querySelectorAll('#nav button');
+    for(var i=0;i<bs.length;i++){bs[i].addEventListener('click',function(){goPage(this.getAttribute('data-p'))});}
+    setTimeout(refresh,0);
+    // 自动刷新：30s 一次，页面在后台时跳过（避免无意义的 ksu.exec 唤醒）
+    setInterval(function(){ if(!document.hidden) refresh(); }, 60000);
+  };
+  if(window.requestAnimationFrame){
+    requestAnimationFrame(function(){ requestAnimationFrame(go); });
+  }else{
+    setTimeout(go,50);
+  }
+}
+
+if(document.readyState==='loading'){
+  document.addEventListener('DOMContentLoaded',bootStart);
+}else{
+  bootStart();
+}
+</script>
+</body>
+</html>

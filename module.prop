@@ -1,0 +1,6 @@
+id=ts_mcp_gateway
+name=Tailscale MCP Gateway
+version=v6.1
+versionCode=610
+author=桉桉
+description=Tailscale 反代网关：SOCKS5 1080 + 多端口转发（WebUI 可增删改）

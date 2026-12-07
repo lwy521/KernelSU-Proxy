@@ -1,0 +1,48 @@
+{
+  "socks5Host": "127.0.0.1",
+  "socks5Port": 1080,
+  "idleTimeoutMs": 18000000,
+  "healthCheckIntervalMs": 10000,
+  "healthCheckTimeoutMs": 3000,
+  "targets": [
+    {
+      "local": 13102,
+      "remoteHost": "100.126.173.70",
+      "remotePort": 3100,
+      "name": "mcp-gateway",
+      "desc": "MCP 网关（锚点锁定）",
+      "locked": true
+    },
+    {
+      "local": 13103,
+      "remoteHost": "100.126.173.70",
+      "remotePort": 3000,
+      "name": "new-api",
+      "probeType": "auto",
+      "desc": "灵跃 API 中转站"
+    },
+    {
+      "local": 13104,
+      "remoteHost": "100.126.173.70",
+      "remotePort": 7890,
+      "name": "clash",
+      "probeType": "auto",
+      "desc": "Clash 代理端口"
+    },
+    {
+      "local": 13105,
+      "remoteHost": "100.111.209.6",
+      "remotePort": 2222,
+      "name": "dsh",
+      "probeType": "auto",
+      "desc": "DSH Go服务，IQOO11的SSH服务连接通道"
+    },
+    {
+      "local": 13106,
+      "remoteHost": "100.126.173.70",
+      "remotePort": 2222,
+      "name": "windos",
+      "probeType": "auto"
+    }
+  ]
+}

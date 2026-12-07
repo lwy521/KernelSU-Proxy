@@ -1,0 +1,233 @@
+#!/system/bin/sh
+# proxy.sh — mihomo 代理管理（Tailscale 直连 + 订阅节点）
+# 用法：
+#   sh proxy.sh status
+#   sh proxy.sh mode tailscale|global
+#   sh proxy.sh sub <订阅URL>
+#   sh proxy.sh update
+#   sh proxy.sh generate
+#   sh proxy.sh restart
+set -u
+M=/data/adb/modules/ts_mcp_gateway
+PD=$M/proxy
+MH=$M/mihomo
+CFG=$MH/config.yaml
+MODE_FILE=$PD/mode.conf
+URL_FILE=$PD/subscription.url
+SUB=$PD/sub.yaml
+LOG=/data/local/tmp/ts-mcp-proxy.log
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG"; echo "$1"; }
+
+get_mode() {
+  m=$(sed -n 's/^mode:[[:space:]]*//p' "$MODE_FILE" 2>/dev/null | head -1 | tr -d ' \r')
+  case "$m" in global) echo global ;; *) echo tailscale ;; esac
+}
+get_url() { [ -f "$URL_FILE" ] && head -1 "$URL_FILE" 2>/dev/null | tr -d '\r' || true; }
+
+fetch_sub() {
+  u=$(get_url)
+  [ -n "$u" ] || { log "no subscription url"; return 1; }
+  mkdir -p "$PD"
+  curl -sL --max-time 90 -A "clash.meta" "$u" -o "$SUB.tmp" 2>/dev/null || { log "download failed"; rm -f "$SUB.tmp"; return 1; }
+  # 兼容 base64 订阅
+  if ! grep -qE "^proxies:|^proxy-providers:" "$SUB.tmp" 2>/dev/null; then
+    if base64 -d "$SUB.tmp" 2>/dev/null | grep -qE "^proxies:|^proxy-providers:"; then
+      base64 -d "$SUB.tmp" > "$SUB.decoded" 2>/dev/null && mv -f "$SUB.decoded" "$SUB.tmp"
+    fi
+  fi
+  if ! grep -qE "^proxies:|^proxy-providers:" "$SUB.tmp" 2>/dev/null; then
+    log "sub invalid (not clash yaml)"
+    rm -f "$SUB.tmp"
+    return 1
+  fi
+  mv -f "$SUB.tmp" "$SUB"
+  date '+%Y-%m-%d %H:%M:%S' > "$PD/last-update"
+  log "subscription updated ($(count_nodes) nodes)"
+  return 0
+}
+
+count_nodes() {
+  nodes_list | wc -l | tr -d ' '
+}
+
+nodes_list() {
+  # 兼容两种节点写法：`- name: xxx` 与 `- { name: 'xxx', ... }`
+  [ -s "$SUB" ] || return 0
+  sed -n '/^proxies:/,/^[a-zA-Z]/p' "$SUB" 2>/dev/null \
+    | sed -n "s/.*name:[[:space:]]*'\([^']*\)'.*/\1/p" \
+    | sort -u
+}
+
+gen_config() {
+  mode=$(get_mode)
+  has_sub=0
+  [ -s "$SUB" ] && has_sub=1
+  mkdir -p "$MH/providers" "$PD"
+  {
+    echo "mixed-port: 0"
+    echo "allow-lan: false"
+    echo "mode: rule"
+    echo "log-level: info"
+    echo "ipv6: true"
+    if [ "$mode" = "global" ]; then
+      echo "tun:"
+      echo "  enable: true"
+      echo "  stack: gvisor"
+      echo "  device: mihomo0"
+      echo "  auto-route: true"
+      echo "  auto-detect-interface: true"
+      echo "  dns-hijack:"
+      echo "    - any:53"
+      echo "dns:"
+      echo "  enable: true"
+      echo "  enhanced-mode: fake-ip"
+      echo "  fake-ip-range: 198.18.0.1/16"
+      echo "  fallback-filter:"
+      echo "    geoip: false"
+      echo "  nameserver:"
+      echo "    - 223.5.5.5"
+      echo "    - 119.29.29.29"
+      echo "  fallback:"
+      echo "    - https://1.1.1.1/dns-query"
+    else
+      echo "tun:"
+      echo "  enable: true"
+      echo "  stack: gvisor"
+      echo "  device: mihomo0"
+      echo "  auto-route: true"
+      echo "  auto-detect-interface: true"
+      echo "  route-address:"
+      echo "    - 100.64.0.0/10"
+      echo "    - fd7a:115c:a1e0::/48"
+    fi
+    echo "proxies:"
+    echo "  - name: TS-SOCKS"
+    echo "    type: socks5"
+    echo "    server: 127.0.0.1"
+    echo "    port: 1080"
+    echo "    udp: false"
+    if [ "$has_sub" = 1 ]; then
+      cp -f "$SUB" "$MH/providers/sub.yaml" 2>/dev/null
+      echo "proxy-providers:"
+      echo "  sub:"
+      echo "    type: file"
+      echo "    path: ./providers/sub.yaml"
+      echo "    health-check:"
+      echo "      enable: true"
+      echo "      url: https://www.gstatic.com/generate_204"
+      echo "      interval: 600"
+      echo "proxy-groups:"
+      echo "  - name: PROXY"
+      echo "    type: url-test"
+      echo "    use:"
+      echo "      - sub"
+      echo "    exclude-filter: \"剩余流量|套餐|到期|官网|订阅|公告|重置|流量\""
+      echo "    url: https://www.gstatic.com/generate_204"
+      echo "    interval: 300"
+    fi
+    echo "rules:"
+    echo "  - IP-CIDR,100.64.0.0/10,TS-SOCKS,no-resolve"
+    echo "  - IP-CIDR6,fd7a:115c:a1e0::/48,TS-SOCKS,no-resolve"
+    if [ "$mode" = "global" ] && [ "$has_sub" = 1 ]; then
+      # 不依赖 MMDB（本机网络拉不到 geoip 数据）：私网 + .cn 直连，其余走订阅
+      echo "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
+      echo "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+      echo "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+      echo "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+      echo "  - DOMAIN-SUFFIX,cn,DIRECT"
+      echo "  - DOMAIN-SUFFIX,com.cn,DIRECT"
+      echo "  - MATCH,PROXY"
+    else
+      echo "  - MATCH,DIRECT"
+    fi
+  } > "$CFG.tmp"
+  mv -f "$CFG.tmp" "$CFG" || { log "FATAL: cannot write $CFG"; return 1; }
+  log "config generated (mode=$mode, sub=$has_sub)"
+  return 0
+}
+
+mihomo_running() { [ -d /sys/class/net/mihomo0 ]; }
+
+stop_mihomo() {
+  for p in $(ps -A -o PID,ARGS 2>/dev/null | grep -E '(^|[ /])mihomo( |$)' | grep -v grep | awk '{print $1}'); do
+    [ "$p" = "$$" ] && continue
+    kill -TERM "$p" 2>/dev/null
+  done
+  i=0
+  while [ $i -lt 10 ]; do
+    mihomo_running || return 0
+    i=$((i+1)); sleep 1
+  done
+  return 0
+}
+
+start_mihomo() {
+  [ -x "$MH/mihomo" ] || { log "FATAL: mihomo missing"; return 1; }
+  mihomo_running && return 0
+  setsid -- "$MH/mihomo" -d "$MH" -f "$CFG" >> "$MH/mihomo.log" 2>&1 < /dev/null &
+  i=0
+  while [ $i -lt 20 ]; do
+    if mihomo_running; then
+      log "mihomo ready after ${i}s"
+      return 0
+    fi
+    i=$((i+1)); sleep 1
+  done
+  log "WARN: mihomo0 not present after 20s"
+  return 1
+}
+
+restart_mihomo() {
+  log "restarting mihomo (mode=$(get_mode))"
+  stop_mihomo
+  gen_config
+  start_mihomo
+  return $?
+}
+
+cmd_status() {
+  mode=$(get_mode)
+  sub=0; [ -s "$SUB" ] && sub=1
+  nodes=0; [ "$sub" = 1 ] && nodes=$(count_nodes)
+  upd=''; [ -f "$PD/last-update" ] && upd=$(cat "$PD/last-update" 2>/dev/null)
+  up=0; mihomo_running && up=1
+  dis=0; [ -e "$MH/disabled" ] && dis=1
+  printf 'MODE=%s\nSUB=%s\nNODES=%s\nUP=%s\nDISABLED=%s\nURL=%s\nUPDATED=%s\n' \
+    "$mode" "$sub" "$nodes" "$up" "$dis" "$(get_url)" "$upd"
+}
+
+cmd_nodes() {
+  nodes_list
+}
+
+ARGS="$*"
+CMD=${1:-status}
+case "$CMD" in
+  status) cmd_status ;;
+  nodes) cmd_nodes ;;
+  generate) gen_config ;;
+  restart) restart_mihomo ;;
+  mode)
+    m=${2:-tailscale}
+    case "$m" in tailscale|global) ;; *) log "bad mode"; exit 1 ;; esac
+    mkdir -p "$PD"
+    printf 'mode: %s\n' "$m" > "$MODE_FILE"
+    rm -f "$MH/disabled" 2>/dev/null
+    log "proxy mode -> $m"
+    restart_mihomo
+    ;;
+  sub)
+    u=${2:-}
+    [ -n "$u" ] || { log "missing url"; exit 1; }
+    mkdir -p "$PD"
+    printf '%s\n' "$u" > "$URL_FILE"
+    log "subscription url saved"
+    fetch_sub || { log "sub fetch failed"; exit 1; }
+    restart_mihomo
+    ;;
+  update)
+    fetch_sub || exit 1
+    restart_mihomo
+    ;;
+  *) log "unknown command: $CMD"; exit 1 ;;
+esac

@@ -1,0 +1,384 @@
+#!/system/bin/sh
+# proxy.sh — mihomo 代理管理（Tailscale 直连 + 订阅节点）
+# 用法：
+#   sh proxy.sh status
+#   sh proxy.sh mode tailscale|global
+#   sh proxy.sh sub <订阅URL>
+#   sh proxy.sh update
+#   sh proxy.sh generate
+#   sh proxy.sh restart
+set -u
+M=/data/adb/modules/ts_mcp_gateway
+PD=$M/proxy
+MH=$M/mihomo
+CFG=$MH/config.yaml
+MODE_FILE=$PD/mode.conf
+URL_FILE=$PD/subscription.url
+SUB=$PD/sub.yaml
+LOG=/data/local/tmp/ts-mcp-proxy.log
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" >> "$LOG"; echo "$1"; }
+
+get_mode() {
+  m=$(sed -n 's/^mode:[[:space:]]*//p' "$MODE_FILE" 2>/dev/null | head -1 | tr -d ' \r')
+  case "$m" in rule|global|direct|tailscale) echo "$m" ;; *) echo rule ;; esac
+}
+get_url() { [ -f "$URL_FILE" ] && head -1 "$URL_FILE" 2>/dev/null | tr -d '\r' || true; }
+
+fetch_sub() {
+  u=$(get_url)
+  [ -n "$u" ] || { log "no subscription url"; return 1; }
+  mkdir -p "$PD"
+  curl -sL --max-time 90 -A "clash.meta" "$u" -o "$SUB.tmp" 2>/dev/null || { log "download failed"; rm -f "$SUB.tmp"; return 1; }
+  # 兼容 base64 订阅
+  if ! grep -qE "^proxies:|^proxy-providers:" "$SUB.tmp" 2>/dev/null; then
+    if base64 -d "$SUB.tmp" 2>/dev/null | grep -qE "^proxies:|^proxy-providers:"; then
+      base64 -d "$SUB.tmp" > "$SUB.decoded" 2>/dev/null && mv -f "$SUB.decoded" "$SUB.tmp"
+    fi
+  fi
+  if ! grep -qE "^proxies:|^proxy-providers:" "$SUB.tmp" 2>/dev/null; then
+    log "sub invalid (not clash yaml)"
+    rm -f "$SUB.tmp"
+    return 1
+  fi
+  mv -f "$SUB.tmp" "$SUB"
+  date '+%Y-%m-%d %H:%M:%S' > "$PD/last-update"
+  log "subscription updated ($(count_nodes) nodes)"
+  return 0
+}
+
+drop_fake() { grep -vE "剩余流量|套餐|到期|官网|订阅|公告|重置|流量"; }
+count_nodes() {
+  nodes_list | drop_fake | wc -l | tr -d ' '
+}
+
+nodes_list() {
+  # 只认行首 `- { name: ...`，避免误抓 servername / sni 等字段
+  [ -s "$SUB" ] || return 0
+  _t=/data/local/tmp/.nodes.$$
+  sed -n '/^proxies:/,/^[a-zA-Z]/p' "$SUB" 2>/dev/null > "$_t"
+  sed -n "s/^[[:space:]]*-[[:space:]]*{[[:space:]]*name:[[:space:]]*//p" "$_t" \
+    | sed "s/,[[:space:]]*[A-Za-z0-9_-]*:.*$//" \
+    | sed "s/^'//; s/'[[:space:]]*$//; s/[[:space:]]*$//"
+  rm -f "$_t" 2>/dev/null
+}
+
+# 提取订阅 rules，把未知策略名（机场自己的组）统一映射到 PROXY
+sub_rules() {
+  [ -s "$SUB" ] || return 0
+  sed -n '/^rules:/,/^[a-zA-Z]/p' "$SUB" 2>/dev/null \
+    | grep -E "^[[:space:]]*- " \
+    | sed "s/^[[:space:]]*- //; s/'//g" \
+    | awk -F',' 'BEGIN{OFS=","} NF>=3 {
+        if($1=="GEOIP" || $1=="GEOSITE" || $1=="MATCH") next
+        p=$3
+        if(p!="DIRECT" && p!="REJECT" && p!="PROXY" && p!="PASS" && p!="REJECT-DROP") $3="PROXY"
+        print "  - "$0
+      }' \
+    | awk 'NR<=600'
+}
+
+gen_config() {
+  mode=$(get_mode)
+  has_sub=0
+  [ -s "$SUB" ] && has_sub=1
+  has_geo=0
+  [ -s "$MH/geoip.metadb" ] && has_geo=1
+  mkdir -p "$MH/providers" "$PD"
+  {
+    echo "mixed-port: 7891"
+    echo "allow-lan: false"
+    echo "mode: rule"
+    echo "log-level: info"
+    if [ "$mode" = "tailscale" ]; then
+      echo "ipv6: true"
+    else
+      echo "ipv6: false"
+    fi
+    echo "external-controller: 127.0.0.1:9090"
+    echo "secret: \"\""
+    if [ "$mode" = "tailscale" ]; then
+      # 独立 Tailscale 模式：只接管 100.64.0.0/10，系统其它流量不碰
+      echo "tun:"
+      echo "  enable: true"
+      echo "  stack: gvisor"
+      echo "  device: mihomo0"
+      echo "  auto-route: true"
+      echo "  auto-detect-interface: true"
+      echo "  route-address:"
+      echo "    - 100.64.0.0/10"
+      echo "    - fd7a:115c:a1e0::/48"
+    else
+      echo "tun:"
+      echo "  enable: true"
+      echo "  stack: gvisor"
+      echo "  device: mihomo0"
+      echo "  auto-route: true"
+      echo "  auto-detect-interface: true"
+      echo "  dns-hijack:"
+      echo "    - any:53"
+      echo "  route-exclude-address:"
+      echo "    - 192.168.0.0/16"
+      echo "    - 10.0.0.0/8"
+      echo "    - 172.16.0.0/12"
+      echo "    - 127.0.0.0/8"
+      echo "dns:"
+      echo "  enable: true"
+      echo "  enhanced-mode: fake-ip"
+      echo "  fake-ip-range: 198.18.0.1/16"
+      echo "  fallback-filter:"
+      echo "    geoip: false"
+      echo "  nameserver:"
+      echo "    - 223.5.5.5"
+      echo "    - 119.29.29.29"
+      echo "  fallback:"
+      echo "    - https://1.1.1.1/dns-query"
+      # 应用自己解析 DNS（Android netd），只能从 TLS SNI / HTTP Host 恢复域名
+      echo "sniffer:"
+      echo "  enable: true"
+      echo "  force-dns-mapping: true"
+      echo "  parse-pure-ip: true"
+      echo "  override-destination: true"
+      echo "  sniff:"
+      echo "    HTTP:"
+      echo "      ports: [80, 8080]"
+      echo "    TLS:"
+      echo "      ports: [443, 8443]"
+    fi
+    echo "proxies:"
+    echo "  - name: TS-SOCKS"
+    echo "    type: socks5"
+    echo "    server: 127.0.0.1"
+    echo "    port: 1080"
+    echo "    udp: false"
+    if [ "$has_sub" = 1 ]; then
+      cp -f "$SUB" "$MH/providers/sub.yaml" 2>/dev/null
+      echo "proxy-providers:"
+      echo "  sub:"
+      echo "    type: file"
+      echo "    path: ./providers/sub.yaml"
+      echo "    health-check:"
+      echo "      enable: true"
+      echo "      url: http://cp.cloudflare.com/generate_204"
+      echo "      interval: 300"
+      echo "proxy-groups:"
+      echo "  - name: PROXY"
+      echo "    type: url-test"
+      echo "    use:"
+      echo "      - sub"
+      echo "    exclude-filter: \"剩余流量|套餐|到期|官网|订阅|公告|重置|流量\""
+      echo "    url: http://cp.cloudflare.com/generate_204"
+      echo "    interval: 300"
+    fi
+    echo "rules:"
+    echo "  - IP-CIDR,100.64.0.0/10,TS-SOCKS,no-resolve"
+    echo "  - IP-CIDR6,fd7a:115c:a1e0::/48,TS-SOCKS,no-resolve"
+    echo "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"
+    echo "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve"
+    echo "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve"
+    echo "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"
+    case "$mode" in
+      tailscale)
+        echo "  - MATCH,DIRECT"
+        ;;
+      direct)
+        echo "  - MATCH,DIRECT"
+        ;;
+      global)
+        # 全局：除本地/100.x 外全部走订阅节点
+        echo "  - MATCH,PROXY"
+        ;;
+      *)
+        # 规则：GEOSITE 分类（本地 geosite.dat）+ 订阅规则 + 国内直连
+        if [ -f "$MH/geosite.dat" ]; then
+          echo "  - GEOSITE,category-ads-all,REJECT"
+          echo "  - GEOSITE,google,PROXY"
+          echo "  - GEOSITE,youtube,PROXY"
+          echo "  - GEOSITE,telegram,PROXY"
+          echo "  - GEOSITE,openai,PROXY"
+          echo "  - GEOSITE,netflix,PROXY"
+          echo "  - GEOSITE,disney,PROXY"
+          echo "  - GEOSITE,twitter,PROXY"
+          echo "  - GEOSITE,github,PROXY"
+          echo "  - GEOSITE,geolocation-!cn,PROXY"
+        fi
+        if [ "$has_sub" = 1 ]; then
+          sub_rules
+        fi
+        if [ "$has_geo" = 1 ]; then
+          echo "  - GEOIP,CN,DIRECT"
+        else
+          echo "  - DOMAIN-SUFFIX,cn,DIRECT"
+          echo "  - DOMAIN-SUFFIX,com.cn,DIRECT"
+        fi
+        echo "  - DOMAIN-SUFFIX,github.com,PROXY"
+        echo "  - MATCH,PROXY"
+        ;;
+    esac
+  } > "$CFG.tmp"
+  mv -f "$CFG.tmp" "$CFG" || { log "FATAL: cannot write $CFG"; return 1; }
+  log "config generated (mode=$mode, sub=$has_sub)"
+  return 0
+}
+
+mihomo_running() { [ -d /sys/class/net/mihomo0 ]; }
+
+stop_mihomo() {
+  for p in $(ps -A -o PID,ARGS 2>/dev/null | grep -E '(^|[ /])mihomo( |$)' | grep -v grep | awk '{print $1}'); do
+    [ "$p" = "$$" ] && continue
+    kill -TERM "$p" 2>/dev/null
+  done
+  i=0
+  while [ $i -lt 10 ]; do
+    mihomo_running || return 0
+    i=$((i+1)); sleep 1
+  done
+  return 0
+}
+
+start_mihomo() {
+  [ -x "$MH/mihomo" ] || { log "FATAL: mihomo missing"; return 1; }
+  mihomo_running && return 0
+  setsid -- "$MH/mihomo" -d "$MH" -f "$CFG" >> "$MH/mihomo.log" 2>&1 < /dev/null &
+  i=0
+  while [ $i -lt 20 ]; do
+    if mihomo_running; then
+      log "mihomo ready after ${i}s"
+      return 0
+    fi
+    i=$((i+1)); sleep 1
+  done
+  log "WARN: mihomo0 not present after 20s"
+  return 1
+}
+
+restart_mihomo() {
+  log "restarting mihomo (mode=$(get_mode))"
+  stop_mihomo
+  gen_config
+  start_mihomo
+  return $?
+}
+
+cmd_status() {
+  mode=$(get_mode)
+  sub=0; [ -s "$SUB" ] && sub=1
+  nodes=0; [ "$sub" = 1 ] && nodes=$(count_nodes)
+  upd=''; [ -f "$PD/last-update" ] && upd=$(cat "$PD/last-update" 2>/dev/null)
+  up=0; mihomo_running && up=1
+  dis=0; [ -e "$MH/disabled" ] && dis=1
+  geox=0; [ -s "$MH/geoip.metadb" ] && geox=1
+  printf 'MODE=%s\nSUB=%s\nNODES=%s\nUP=%s\nDISABLED=%s\nURL=%s\nUPDATED=%s\nGEOX=%s\n' \
+    "$mode" "$sub" "$nodes" "$up" "$dis" "$(get_url)" "$upd" "$geox"
+}
+
+cmd_nodes() {
+  nodes_list
+}
+
+cmd_geox_bg() {
+  # 后台执行 geox（下载 + 重启 mihomo），立即返回
+  ( setsid sh "$0" geox > /data/local/tmp/ts_geox.log 2>&1 ) &
+  echo started
+}
+
+# ---- v6.6: 节点延迟（mihomo API 并发测速）----
+cmd_provider() {
+  mihomo_running || { echo "{}"; return 0; }
+  curl -s -m 10 "http://127.0.0.1:9090/providers/proxies/sub" 2>/dev/null || echo "{}"
+}
+
+cmd_healthcheck() {
+  mihomo_running || { echo "no"; return 0; }
+  setsid curl -s -m 30 -o /dev/null "http://127.0.0.1:9090/providers/proxies/sub/healthcheck" </dev/null >/dev/null 2>&1 &
+  echo started
+}
+
+cmd_delay_one() {
+  # $2 = 已由页面 encodeURIComponent 的节点名
+  mihomo_running || { echo "__DELAY_NO_MIHOMO__"; return 1; }
+  _n="$2"
+  [ -n "$_n" ] || { echo "__DELAY_BAD__"; return 1; }
+  curl -s -m 20 "http://127.0.0.1:9090/proxies/$_n/delay?url=http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204&timeout=5000" 2>/dev/null
+}
+
+cmd_proxies() {
+  mihomo_running || { echo "{}"; return 0; }
+  curl -s -m 10 "http://127.0.0.1:9090/proxies" 2>/dev/null || echo "{}"
+}
+
+cmd_delay() {
+  if ! mihomo_running; then
+    echo "__DELAY_NO_MIHOMO__"
+    return 1
+  fi
+  _u="http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204"
+  _r=$(curl -s -m 90 "http://127.0.0.1:9090/group/PROXY/delay?url=$_u&timeout=5000" 2>/dev/null)
+  [ -n "$_r" ] || { echo "__DELAY_FAIL__"; return 1; }
+  echo "$_r"
+  return 0
+}
+
+# ---- v6.5: Geo 资源更新（经 mihomo 自己的 7891 端口下载，不依赖其它 App）----
+cmd_geox() {
+  if ! mihomo_running; then
+    log "geox: mihomo not running (need proxy to reach github)"
+    echo "__GEOX_NO_MIHOMO__"
+    return 1
+  fi
+  _p="http://127.0.0.1:7891"
+  _base="https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest"
+  _ok=0; _fail=0
+  for _spec in "geoip.metadb:$_base/geoip.metadb" "geoip.dat:$_base/geoip.dat" "geosite.dat:$_base/geosite.dat" "GeoLite2-ASN.mmdb:$_base/GeoLite2-ASN.mmdb"; do
+    _n=${_spec%%:*}; _u=${_spec#*:}
+    _tmp="$MH/.geox.$_n.$$"
+    if curl -sL -x "$_p" --max-time 180 -o "$_tmp" "$_u" 2>/dev/null && [ -s "$_tmp" ]; then
+      mv -f "$_tmp" "$MH/$_n" 2>/dev/null && _ok=$((_ok+1)) && log "geox updated: $_n"
+    else
+      rm -f "$_tmp" 2>/dev/null; _fail=$((_fail+1)); log "geox failed: $_n"
+    fi
+  done
+  log "geox done (ok=$_ok fail=$_fail)"
+  gen_config
+  restart_mihomo
+  [ "$_ok" -gt 0 ] && echo "__GEOX_OK__" || echo "__GEOX_FAIL__"
+  return 0
+}
+
+ARGS="$*"
+CMD=${1:-status}
+case "$CMD" in
+  status) cmd_status ;;
+  nodes) cmd_nodes ;;
+  geox) cmd_geox ;;
+  geox-bg) cmd_geox_bg ;;
+  delay) cmd_delay ;;
+  proxies) cmd_proxies ;;
+  delay-one) cmd_delay_one "$@" ;;
+  provider) cmd_provider ;;
+  healthcheck) cmd_healthcheck ;;
+  generate) gen_config ;;
+  restart) restart_mihomo ;;
+  mode)
+    m=${2:-tailscale}
+    case "$m" in rule|global|direct|tailscale) ;; *) log "bad mode"; exit 1 ;; esac
+    mkdir -p "$PD"
+    printf 'mode: %s\n' "$m" > "$MODE_FILE"
+    rm -f "$MH/disabled" 2>/dev/null
+    log "proxy mode -> $m"
+    restart_mihomo
+    ;;
+  sub)
+    u=${2:-}
+    [ -n "$u" ] || { log "missing url"; exit 1; }
+    mkdir -p "$PD"
+    printf '%s\n' "$u" > "$URL_FILE"
+    log "subscription url saved"
+    fetch_sub || { log "sub fetch failed"; exit 1; }
+    restart_mihomo
+    ;;
+  update)
+    fetch_sub || exit 1
+    restart_mihomo
+    ;;
+  *) log "unknown command: $CMD"; exit 1 ;;
+esac

@@ -1,0 +1,29 @@
+# mihomo：仅把 Tailscale 网段导到本机 tailscaled 的 SOCKS5，
+# 不接管其它流量（避免影响手机正常上网）
+mixed-port: 0
+allow-lan: false
+mode: rule
+log-level: debug
+ipv6: true
+
+tun:
+  enable: true
+  stack: gvisor
+  device: mihomo0
+  auto-route: true
+  auto-detect-interface: true
+  route-address:
+    - 100.64.0.0/10
+    - fd7a:115c:a1e0::/48
+
+proxies:
+  - name: TS-SOCKS
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+    udp: false
+
+rules:
+  - IP-CIDR,100.64.0.0/10,TS-SOCKS,no-resolve
+  - IP-CIDR6,fd7a:115c:a1e0::/48,TS-SOCKS,no-resolve
+  - MATCH,DIRECT
