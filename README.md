@@ -21,7 +21,7 @@
 
 ## 安装
 
-1. 从 [Releases](https://github.com/lwy521/KernelSU-Web-Proxy/releases) 下载 `ts_mcp_gateway-*.zip`。
+1. 从 [Releases](https://github.com/lwy521/KernelSU-Proxy/releases) 下载 `ts_mcp_gateway-*.zip`。
 2. KernelSU 管理器 → 模块 → 从本地安装，选择该 ZIP。
 3. 重启设备，模块开机自动拉起。
 
