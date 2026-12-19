@@ -369,6 +369,9 @@ net_online() {
 #   若 3000 也不通 → 要么对端整机下线, 要么隧道坏(交给 L3 区分)
 peer_alive() {
   [ "$HAVE_CURL" -eq 1 ] || return 2   # 2=无法判断
+  # 对端地址仍是默认占位（未配置）时不探测，按"对端正常"处理：
+  #   返回 2 会触发保守重启，返回 1 会误报对端下线，均不合适。
+  [ "$TS_IP" = "100.64.0.1" ] && return 0
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time $PROBE_TIMEOUT \
     "http://$TS_IP:$PEER_ALIVE_PORT$PEER_ALIVE_PATH" 2>/dev/null)

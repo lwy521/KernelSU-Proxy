@@ -106,6 +106,8 @@ port_ok() {
 #   100.64/10 由核心 TUN 直接接管，curl 直连即可。
 probe3() {
   command -v curl >/dev/null 2>&1 || return 0
+  # 对端地址仍是默认占位（未配置）时不探测，否则每轮超时(rc=28)都会误报 PEER_DOWN。
+  [ "$PROBE_HOST" = "100.64.0.1" ] && return 0
   _r=$(timeout 14 curl -s -o /dev/null \
         -w '%{http_code} %{exitcode}' --max-time 12 \
         "http://$PROBE_HOST:$PROBE_PORT/" 2>/dev/null)
