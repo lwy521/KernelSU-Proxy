@@ -1,0 +1,17 @@
+schemaVersion: 1
+id: ts_mcp_gateway
+name: 网络代理
+summary: Concord 单进程组网代理：Tailscale(tsnet) + 代理 + TUN 三合一，一张网卡承载全部流量，带 WebUI 可视化管理。
+description: README.md
+license: MIT
+homepage: https://github.com/lwy521/KernelSU-Web-Proxy
+support: https://github.com/lwy521/KernelSU-Web-Proxy/issues
+tags:
+  - android
+  - proxy
+  - clash
+  - tailscale
+  - kernelsu
+compatibility:
+  architectures:
+    - arm64-v8a

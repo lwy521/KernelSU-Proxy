@@ -1,4 +1,6 @@
-# KernelSU Web Proxy
+# 网络代理（KernelSU 模块）
+
+![界面预览](docs/images/preview.jpg)
 
 > Android (KernelSU) 网络代理模块：单进程 Concord 核心（FlClash 内核）提供
 > Tailscale 组网(tsnet) + 代理 + TUN 三合一，带完整 WebUI 可视化管理。
@@ -13,9 +15,25 @@
   实时速度 / 连接 / 流量统计、应用级排除（ip rule 绕过）
 - **订阅**：provider 自动更新、节点延迟测速、固定节点
 - **GEO 资源**：geoip / geosite 按需下载与更新（引擎目录自动识别）
-- **adblock**：rule-provider 域名 / classical 规则集 + hosts_blocker 双重拦截
+- **adblock**：rule-provider 域名 / classical 规则集双重拦截
 - **无线调试**：可信 WiFi 自动开启 ADB 的授权管理
 - **看门狗**：核心卡死自愈（队列积压 + API 无响应 → 自动重启）
+
+## 安装
+
+1. 从 [Releases](https://github.com/lwy521/KernelSU-Web-Proxy/releases) 下载 `ts_mcp_gateway-*.zip`。
+2. KernelSU 管理器 → 模块 → 从本地安装，选择该 ZIP。
+3. 重启设备，模块开机自动拉起。
+
+本 ZIP 已包含运行所需全部二进制（Concord 核心 + node 运行时 + GEO 资源），
+装完即可用，无需额外下载。
+
+## 使用
+
+1. WebUI 里填入自己的订阅 URL（订阅页，或 `config/concord.yaml` 的
+   `proxy-providers.sub.url`）。
+2. 选择节点与分流模式（全局 / 规则 / 直连）。
+3. 需要应用级排除时，在 WebUI 的应用列表里勾选（底层用 ip rule 绕过）。
 
 ## 模块结构
 
@@ -23,6 +41,7 @@
 service.sh                  # 开机自启入口
 action.sh                   # KernelSU Action 按钮
 module.prop                 # 模块信息
+module.yaml                 # KernelSU Modules 上架元数据
 config/
   concord.yaml              # 核心配置模板（订阅 URL 需自行填入）
   proxy.sh                  # WebUI 后端命令入口（status/sub/geox/...）
@@ -30,23 +49,17 @@ config/
   tun.conf                  # TUN 默认参数
 scripts/
   ts-concord-service.sh     # Concord 核心启停
-  ts-mcp-service.sh         # 引擎编排（concord / 旧版 tailscaled+mihomo）
+  ts-mcp-service.sh         # 引擎编排
   ts_mcp_watchdog.sh        # 看门狗
-  applabel.js                   # 应用列表（包名→中文名）
-  applabels.sh                  # 应用列表生成入口
-  ts_req_stats.js                # 连接级流量统计
+  applabel.js               # 应用列表（包名→中文名）
+  applabels.sh              # 应用列表生成入口
+  ts_req_stats.js           # 连接级流量统计
 webroot/index.html          # WebUI 单页
 proxy/                      # 运行时状态 conf（端口/模式/排除清单）
-docs/                       # 设计与迁移文档
-hosts_blocker/              # hosts 去广告（独立自启）
+concord/                    # Concord 核心二进制与 GEO 资源
+native/                     # node 运行时
+docs/                       # 设计文档与截图
 ```
-
-## 使用
-
-1. 安装模块到 KernelSU，重启后自动拉起。
-2. WebUI 里填入自己的订阅 URL（`config/concord.yaml` 的
-   `proxy-providers.sub.url`，或 WebUI 订阅页）。
-3. 二进制（Concord 核心 / node）与 GEO 资源按需放置，不入库。
 
 ## 已知限制
 
@@ -55,6 +68,7 @@ hosts_blocker/              # hosts 去广告（独立自启）
 - concord standalone 不支持 `tun.exclude-package`，应用排除用
   ip rule 绕过实现。
 - watchdog 被 `kill -TERM` 杀不死（有 trap），需 `kill -9` + 清锁。
+- 仅支持 arm64-v8a。
 
 ## License
 
