@@ -76,9 +76,8 @@ TS_SOCK=$TS_STATE/tailscaled.sock
 TS_LOG=$TS_STATE/tailscaled.log
 # [2026-12-15] 端口反代已下线：SOCKS5_PORT/LOCAL_PORT/TARGETS_FILE 全部移除。
 #   组网由 Concord 直接接管 100.64.0.0/10，探针一律直连 tailnet 地址，不再经 SOCKS5 中转。
-# [FIX 2026-12-15] 旧的探测地址已不在 tailnet 里，e2e 每轮必超时(rc=28)。
-#   请把 TS_IP 改成你自己的 tailnet 节点地址（或用环境变量 TS_IP 覆盖）。
-#   现指向 DESKTOP-FU7FCRE，同时跑 mcp-gateway:3100 与 new-api:3000。
+# [FIX 2026-12-15] 旧值（早前的探测地址）已不在 tailnet 里，e2e 每轮必超时(rc=28)。
+#   现由使用者按自己的 tailnet 对端地址配置。
 TS_IP=${TS_IP:-100.64.0.1}   # 改成你自己的 tailnet 节点地址
 TS_PORT=3100
 PID_DIR=/data/adb/tailscale
@@ -334,7 +333,7 @@ tcp_alive() { # $1=port
 # 只看默认路由 + TCP 连通, 不用 DNS(避免 DNS 故障污染判据)
 net_online() {
   # [FIX 2026-10-25] 原判断 `ip route show default` 输出非空即可,
-  #   但本机该命令会输出 scope link 路由(如 10.100.128.44/30) 和 VPN 主机路由,
+  #   但本机该命令会输出 scope link 路由(如 <示例内网>/30) 和 VPN 主机路由,
   #   导致门闩形同虚设, 永远判定"有网"。
   #   注意: Android 的默认路由在独立路由表(wlan0/rmnet_*/dummy0), 主表看不到,
   #   必须用 `table all` 才能查到。dummy0 是 Android 占位表, 需排除。
@@ -365,7 +364,7 @@ net_online() {
 
 # ---- v9.3: L2 对端层判据(对端机器还活着吗) ----
 # [2026-12-15] 改为直连探针：端口反代已下线，链路里没有 SOCKS5 中转，
-#   直接打 tailnet 地址。打对端的另一个端口(3000 new-api)做交叉验证。
+#   直接打 tailnet 地址。可打对端另一个端口做交叉验证。
 #   若 3000 通而 3100 不通 → 对端 MCP 服务挂了
 #   若 3000 也不通 → 要么对端整机下线, 要么隧道坏(交给 L3 区分)
 peer_alive() {
@@ -706,7 +705,7 @@ tailnet_stats() {
       fi
     fi
     # 本机 tailnet IP：日志里只出现 peer 的地址，拿不到可靠的自有 IP。
-    #   宁可不显示，也不要错显示成对端地址（之前误显示成对端 IP）。
+    #   宁可不显示，也不要错显示成对端地址（之前误显示成对端地址）。
     _ip=""
     # [2026-12-18] 新内核不再打印 "tsnet starting with hostname"，只 grep 日志会永远拿到
     #   默认名 ts-mcp-gateway。优先读 concord.yaml 的 mesh.tailscale.hostname。

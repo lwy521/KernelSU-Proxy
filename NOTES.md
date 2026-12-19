@@ -201,7 +201,7 @@ EXPIRE=套餐到期：长期有效                   机场到期信息节点
 
 原来是三层：L1 本机网络 → L3 SOCKS5 握手 → L2 经 SOCKS5 打对端 3000。现在：
 
-- **e2e**：`curl -H @curl_headers.conf http://100.100.100.100:3100/health`，直连，不再加 `--socks5-hostname`
+- **e2e**：`curl -H @curl_headers.conf http://<你的节点IP>:3100/health`，直连，不再加 `--socks5-hostname`
 - **L2**：直连 `$TS_IP:3000`（对端存活探针）
 - **L3**：读核心日志末条 `state: Running` 判组网状态（`tailnet_alive`），不依赖对端
 
@@ -246,7 +246,7 @@ panic 前 10 秒内核日志完全静默，8 个 CPU 的 next event 全部等于
 
 ```
 wlan0        flags=<NO-CARRIER,BROADCAST,MULTICAST,UP>   无 IPv4（已关）
-rmnet_data3  flags=<>                                   有 10.88.52.30，ping 223.5.5.5 通
+rmnet_data3  flags=<>                                   有 <内网IP>，ping 223.5.5.5 通
 ```
 
 rmnet 是点对点链路，内核报的 state/flags 跟"能不能出网"没关系，连 UP 位都没有也可能完全可用。于是检测永远失败 → 回退绑死配置里的 `interface-name` → 核心拿一块**已经断开的网卡**去 bind。

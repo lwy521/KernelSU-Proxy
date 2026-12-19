@@ -1196,7 +1196,7 @@ cmd_kernel_update_bg() {
   echo started
 }
 
-# ---- v9.1: concord 内核更新 ----
+# ---- v0.9.1: concord 内核更新 ----
 # concord 是三件套：FlClashCore(Rust) + libconcord_tsnet.so(Go c-shared) + 私有 glibc。
 # 上游只发整包 deb，core 与 tsnet 之间有 cts_abi_version 与共享内存布局校验，
 #   必须同一批替换，单独换 core 会崩或直接拒载。
