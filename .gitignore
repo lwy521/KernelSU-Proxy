@@ -1,0 +1,16 @@
+# 运行时产物（设备上自动生成/下载，不入库）
+proxy/sub.yaml
+proxy/subscription.url
+proxy/last-update
+mihomo/
+native/
+concord/
+backup/
+*.log
+*.log[0-9].txt
+cache.db
+*.pid
+*.status
+config/engine.conf
+config/adb_wifi.conf
+config/targets.json.bak

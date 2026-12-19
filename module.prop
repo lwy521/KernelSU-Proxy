@@ -1,0 +1,6 @@
+id=ts_mcp_gateway
+name=🌐 网络代理
+version=v9.0
+versionCode=900
+author=桉桉
+description=Concord 核心（FlClash v0.9.6-pre.4）单进程组网代理：Tailscale 组网(tsnet) + 代理 + TUN 三合一，比原 mihomo 方案少一个进程、CPU/内存更低；保留 SOCKS5 1080、多端口映射、订阅节点与分流规则、IPv4/IPv6、无线调试、WebUI 可视管理

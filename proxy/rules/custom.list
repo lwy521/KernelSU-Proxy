@@ -1,0 +1,8 @@
+# 自定义分流规则（每行一条，会在 MATCH 之前注入核心配置）
+# 语法参考 Clash/Mihomo rules：
+#   DOMAIN-SUFFIX,example.com,PROXY
+#   DOMAIN-KEYWORD,google,PROXY
+#   IP-CIDR,1.2.3.0/24,DIRECT,no-resolve
+#   GEOIP,CN,DIRECT
+#
+# 空文件或全是注释时不会注入任何规则。

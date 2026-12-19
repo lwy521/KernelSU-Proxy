@@ -1,0 +1,124 @@
+mixed-port: 7890
+# [FIX 2026-12-16] 出站网卡由 ts-concord-service.sh 的 detect_iface 在每次
+#   start 时检测并写回本项（WiFi 优先，其次第一个有 IPv4 的移动数据口）。
+#   不要在顶层加 auto-detect-interface：核心只认 tun: 段里的那个键，顶层同名的
+#   会被当成未知配置项（实测核心日志 "auto-detect-interface: unknown key"），
+#   加了也不生效，只会误导排查。
+#   核心不会在运行中重新选网卡，绑定那块消失后必须重启核心才能跟上。
+interface-name: wlan0
+allow-lan: true
+bind-address: "*"
+mode: rule
+# [2026-12-15] info 会给每条连接写一行日志（实测约 2.5MB/小时），
+#   改成 warning 只留告警，省掉大量磁盘 IO 和字符串格式化开销。
+#   排查问题时可临时调回 info。
+log-level: warning
+ipv6: true
+external-controller: 127.0.0.1:9090
+secret: ""
+
+# [2026-12-15] 原生性能选项（concord 已确认支持这些键）
+#   tcp-concurrent  域名解析出多个 IP 时并发拨号取最快（FlClash 默认开）
+#   unified-delay   延迟计算剥离协议握手开销，避免 url-test 挑到"握手少但链路慢"的节点
+#   find-process-mode off  本模块不用 PROCESS-NAME/PATH 规则，关掉省掉每条连接一次进程查找
+tcp-concurrent: true
+unified-delay: true
+find-process-mode: off
+
+mesh:
+  tailscale:
+    enable: true
+    hostname: PLR110
+    accept-routes: true
+    exit-node-allow-lan-access: true
+    state-dir: tailscale
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  # 98.18 与 TUN 地址段 198.18.0.1/30 冲突，改用 198.19
+  fake-ip-range: 198.19.0.1/16
+  # IPv6 fake-ip 必须落在 TUN 的 IPv6 网段(fdfe:dcba:9876::/126)内，
+  # 否则解析出 2001::1 之类的地址不在 TUN 路由范围，流量进不了核心。
+  fake-ip-range6: "fdfe:dcba:9876::/64"
+  fake-ip-filter:
+    - "*.lan"
+    - "*.local"
+    - localhost.*
+  nameserver:
+    - https://dns.alidns.com/dns-query
+    - https://doh.pub/dns-query
+  proxy-server-nameserver:
+    - https://dns.alidns.com/dns-query
+
+tun:
+  enable: true
+  # [2026-12-15] concord 的 TUN 只实现 system 一种（crates/tun），
+  #   gvisor/mixed/mips 是 mihomo 的概念，写在这里不会生效。
+  stack: system
+  device: concord0
+  auto-route: false
+  # [FIX 2026-12-16] 核心不认 auto-detect-interface —— 放顶层、放 tun: 段都会
+  #   报 "unknown key"（实测），它没有运行中自己换网卡的能力。出站网卡完全靠
+  #   ts-concord-service.sh 的 detect_iface 在每次 start 时检测并写回顶层
+  #   interface-name；绑定那块消失后必须重启核心才能跟随。
+  mtu: 1500
+  dns-hijack:
+    - any:53
+  route-address:
+    - 0.0.0.0/0
+    - "::/0"
+  route-exclude-address:
+    - 0.0.0.0/0
+    - "::/0"
+
+# [2026-12-15] 端口反代已下线，socks-in(1080) 入站随之移除——
+#   仅 ts_mcp_proxy.js 使用，删除后无消费者。组网流量由 TUN 直接接管。
+#   http-in(1081) 保留：给需要显式 HTTP 代理的程序用。
+listeners:
+  - name: http-in
+    type: http
+    listen: 127.0.0.1
+    port: 1081
+
+proxy-providers:
+  sub:
+    type: http
+    url: "https://your-provider.example/subscribe?token=YOUR_TOKEN"   # 填入你自己的订阅地址
+    interval: 21600
+    path: ./providers/sub.yaml
+    health-check:
+      enable: true
+      url: http://cp.cloudflare.com/generate_204
+      interval: 300
+
+proxy-groups:
+  # exclude-filter 必须排除订阅里的信息伪节点（剩余流量/到期时间等），
+  # 否则 url-test 会把它们当节点选中，流量就废了。
+  # smart 比 url-test 抗抖动：带 tolerance 容差，按实际可用性择优，
+  #   避免 url-test 选中「测速快但实际连不上」的节点后一直不切换。
+  - name: AUTO
+    type: smart
+    use: [sub]
+    exclude-filter: "剩余流量|套餐|到期|官网|订阅|公告|重置|流量|过期|失效|客服|网址"
+    url: http://cp.cloudflare.com/generate_204
+    interval: 120
+    timeout: 8
+    tolerance: 50
+  - name: PROXY
+    type: select
+    proxies: [AUTO]
+    use: [sub]
+    exclude-filter: "剩余流量|套餐|到期|官网|订阅|公告|重置|流量|过期|失效|客服|网址"
+
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - IP-CIDR6,fc00::/7,DIRECT,no-resolve
+  - IP-CIDR6,fe80::/10,DIRECT,no-resolve
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,PROXY
