@@ -643,8 +643,20 @@ cmd_status() {
     _tunup=1
     ip route show table main 2>/dev/null | grep -qE '^default .*dev concord0' && _tunup=2
   fi
-  printf 'MODE=%s\nSUB=%s\nNODES=%s\nUP=%s\nDISABLED=%s\nURL=%s\nUPDATED=%s\nGEOX=%s\nRULECOUNT=%s\nMIXEDPORT=%s\nTUNSTACK=%s\nTUNIPV6=%s\nTUNDNS=%s\nTUNLAN=%s\nTUNTEST=%s\nTUNTLS=%s\nTUNSYS=%s\nTUNVPN=%s\nTUNTUN=%s\nAUTO=%s\nAUTOINT=%s\nAUTOLAST=%s\nKERNELVER=%s\nTAILSCALEDVER=%s\nFIXED=%s\nTUNUP=%s\n' \
-    "$mode" "$sub" "$nodes" "$up" "$dis" "$(get_url)" "$upd" "$geox" "$_rc" "$(get_mixed_port)" "$(concord_running 2>/dev/null && echo gvisor || get_tunopt STACK gvisor)" "$(get_tunopt IPV6 0)" "$(get_tunopt DNSHIJACK 1)" "$(get_tunopt LAN 0)" "$(get_tunopt TESTTIMEOUT 8000)" "$(get_tunopt TLSVERIFY 1)" "$(get_tunopt SYSPROXY 0)" "$(get_tunopt VPN 1)" "$(get_tunopt TUN 1)" "$(get_auto | awk '{print $1}')" "$(get_auto | awk '{print $2}')" "$(get_auto | awk '{print $3}')" "$(kernel_cur)" "$(ts_cur)" "$(cat "$PD/fixed-node.conf" 2>/dev/null | head -1)" "$_tunup"
+  # [FIX 2026-12-21] 核心/网卡没正常起来时，把这轮启动的最后一条错误写进状态，
+  #   界面状态区可直接显示（0.9.7 起核心启动失败会打印原因）。
+  _kerr=''
+  if [ "$_tunup" != "2" ] && [ -f /data/local/tmp/ts-concord.log ]; then
+    _ks=$(grep -n 'starting concord' /data/local/tmp/ts-concord.log 2>/dev/null | tail -1 | cut -d: -f1)
+    if [ -n "$_ks" ]; then
+      _kerr=$(tail -n +"$_ks" /data/local/tmp/ts-concord.log 2>/dev/null)
+    else
+      _kerr=$(tail -n 40 /data/local/tmp/ts-concord.log 2>/dev/null)
+    fi
+    _kerr=$(printf '%s\n' "$_kerr" | grep -iE 'error|fatal|panic|failed' | tail -1 | tr '\r\n' '  ' | cut -c1-160)
+  fi
+  printf 'MODE=%s\nSUB=%s\nNODES=%s\nUP=%s\nDISABLED=%s\nURL=%s\nUPDATED=%s\nGEOX=%s\nRULECOUNT=%s\nMIXEDPORT=%s\nTUNSTACK=%s\nTUNIPV6=%s\nTUNDNS=%s\nTUNLAN=%s\nTUNTEST=%s\nTUNTLS=%s\nTUNSYS=%s\nTUNVPN=%s\nTUNTUN=%s\nAUTO=%s\nAUTOINT=%s\nAUTOLAST=%s\nKERNELVER=%s\nTAILSCALEDVER=%s\nFIXED=%s\nTUNUP=%s\nKERNELERR=%s\n' \
+    "$mode" "$sub" "$nodes" "$up" "$dis" "$(get_url)" "$upd" "$geox" "$_rc" "$(get_mixed_port)" "$(concord_running 2>/dev/null && echo gvisor || get_tunopt STACK gvisor)" "$(get_tunopt IPV6 0)" "$(get_tunopt DNSHIJACK 1)" "$(get_tunopt LAN 0)" "$(get_tunopt TESTTIMEOUT 8000)" "$(get_tunopt TLSVERIFY 1)" "$(get_tunopt SYSPROXY 0)" "$(get_tunopt VPN 1)" "$(get_tunopt TUN 1)" "$(get_auto | awk '{print $1}')" "$(get_auto | awk '{print $2}')" "$(get_auto | awk '{print $3}')" "$(kernel_cur)" "$(ts_cur)" "$(cat "$PD/fixed-node.conf" 2>/dev/null | head -1)" "$_tunup" "$_kerr"
 }
 
 # concord 组网登录地址：从核心日志里取最近一条 login.tailscale.com 链接。
@@ -1196,7 +1208,7 @@ cmd_kernel_update_bg() {
   echo started
 }
 
-# ---- v0.9.3: concord 内核更新 ----
+# ---- v0.9.4-alpha.1: concord 内核更新 ----
 # concord 是三件套：FlClashCore(Rust) + libconcord_tsnet.so(Go c-shared) + 私有 glibc。
 # 上游只发整包 deb，core 与 tsnet 之间有 cts_abi_version 与共享内存布局校验，
 #   必须同一批替换，单独换 core 会崩或直接拒载。
@@ -1230,9 +1242,24 @@ cc_elf_glibc() {
 }
 cc_glibc_num() { echo "$1" | awk -F. '{printf "%d%d", $1, $2}'; }
 # releases.atom 不走 GitHub API，不会撞限流；第 1 个 title 是栏目名，第 2 个才是最新 tag
+# [FIX 2026-12-21] 单次 20s 超时没拉到时直接判 NETFAIL。改成 30s 超时 + 最多尝试 3 次
+#   （重试 2 次），失败时往 stderr 写 __CC_RETRY__ n，界面据此提示"版本获取失败，正在重试 n/2 次"。
+#   调用方可用 CC_TAG_TRIES / CC_TAG_TIMEOUT 覆盖（ts-mcp-service 轮询要短超时，传 1 次/20s）。
 cc_latest_tag() {
-  curl -s -m 20 https://github.com/$CC_REPO/releases.atom 2>/dev/null \
-    | tr '<' '\n' | sed -n 's/^title>//p' | sed -n '2p' | tr -d ' \r'
+  _cct=0; _ccn=3; _ccto=30
+  [ -n "${CC_TAG_TRIES:-}" ] && _ccn=$CC_TAG_TRIES
+  [ -n "${CC_TAG_TIMEOUT:-}" ] && _ccto=$CC_TAG_TIMEOUT
+  while [ "$_cct" -lt "$_ccn" ]; do
+    _cct=$((_cct+1))
+    _tag=$(curl -s -m "$_ccto" https://github.com/$CC_REPO/releases.atom 2>/dev/null \
+      | tr '<' '\n' | sed -n 's/^title>//p' | sed -n '2p' | tr -d ' \r')
+    if [ -n "$_tag" ]; then echo "$_tag"; return 0; fi
+    if [ "$_cct" -lt "$_ccn" ]; then
+      echo "__CC_RETRY__ $_cct" >&2
+      sleep 3
+    fi
+  done
+  return 1
 }
 
 cmd_concord_info() {
@@ -1304,8 +1331,28 @@ cmd_concord_update() {
   log "concord update -> $_tag ($(basename "$_gh" 2>/dev/null || echo "$_name"))"
   _ok=0
   for _base in "$_gh" "https://ghfast.top/$_gh" "https://ghproxy.net/$_gh"; do
-    rm -f "$_tmp/deb" 2>/dev/null
-    _http=$(curl -sL -m 300 -w '%{http_code}' "$_base" -o "$_tmp/deb" 2>/dev/null)
+    rm -f "$_tmp/deb" "$_tmp/http" 2>/dev/null
+    # [FIX 2026-12-21] 下载改成后台 curl + 每秒看文件大小，往 stdout 写
+    #   __CC_PROGRESS__ pct，界面就能显示"下载进度 xx%"。总大小先 HEAD 取
+    #   Content-Length；拿不到就只报 0%，不影响下载本身。
+    _total=$(curl -sIL -m 20 "$_base" 2>/dev/null | tr -d '\r' \
+      | awk 'tolower($1)=="content-length:"{l=$2} END{print l+0}')
+    curl -sL -m 300 -w '%{http_code}' "$_base" -o "$_tmp/deb" > "$_tmp/http" 2>/dev/null &
+    _cpid=$!
+    _last=-1
+    while kill -0 "$_cpid" 2>/dev/null; do
+      _sz=$(stat -c %s "$_tmp/deb" 2>/dev/null | tr -cd '0-9'); [ -z "$_sz" ] && _sz=0
+      _pct=0
+      [ "$_total" -gt 0 ] && _pct=$((_sz * 100 / _total))
+      [ "$_pct" -gt 100 ] && _pct=100
+      if [ "$_total" -gt 0 ] && [ "$_pct" -ne "$_last" ]; then
+        echo "__CC_PROGRESS__ $_pct"
+        _last=$_pct
+      fi
+      sleep 1
+    done
+    wait "$_cpid" 2>/dev/null
+    _http=$(cat "$_tmp/http" 2>/dev/null | tr -cd '0-9')
     _sz=$(stat -c %s "$_tmp/deb" 2>/dev/null | tr -cd '0-9')
     # deb 至少几 MB；404 页面只有几字节，之前没查状态码会把它当安装包
     if [ "$_http" = "200" ] && [ -n "$_sz" ] && [ "$_sz" -gt 1000000 ]; then
@@ -1702,6 +1749,7 @@ _log_specs() {
   echo "module:/data/local/tmp/ts-mcp-module.log"
   echo "sync:/data/local/tmp/ts-mcp-sync.log"
   echo "proxy:/data/local/tmp/ts-mcp-proxy.log"
+  echo "concord:/data/local/tmp/ts-concord.log"
   echo "tailscaled:/data/adb/tailscale/tailscaled.log"
   echo "mihomo:$MH/mihomo.log"
 }
@@ -1709,7 +1757,7 @@ cmd_logquery() {
   _s=${2:-}; _e=${3:-}; _lv=${4:-err,warn,info}
   [ -z "$_s" ] && _s="1970-01-01 00:00:00"
   [ -z "$_e" ] && _e="2099-12-31 23:59:59"
-  for _f in /data/local/tmp/ts-mcp-service.log /data/local/tmp/ts-mcp-module.log /data/local/tmp/ts-mcp-sync.log; do
+  for _f in /data/local/tmp/ts-mcp-service.log /data/local/tmp/ts-mcp-module.log /data/local/tmp/ts-mcp-sync.log /data/local/tmp/ts-mcp-proxy.log; do
     [ -f "$_f" ] || continue
     awk -v s="$_s" -v e="$_e" -v lv="$_lv" '
     {
@@ -1725,6 +1773,22 @@ cmd_logquery() {
       print
     }' "$_f" 2>/dev/null
   done
+  # [FIX 2026-12-21] 「查看日志」原来漏了内核日志。内核日志行首没有日期
+  #   （[WARNING] [TCP] ...），没法按时间筛，只按级别过滤，最近 300 行返回；
+  #   0.9.7 起核心启动失败的原因也写在这里。
+  _f=/data/local/tmp/ts-concord.log
+  if [ -f "$_f" ]; then
+    awk -v lv="$_lv" '
+    {
+      low=tolower($0)
+      is_err=(low ~ /error|fail|denied|timeout|fatal/)
+      is_warn=(low ~ /warn/)
+      if (is_err) { if (index(lv,"err")==0) next }
+      else if (is_warn) { if (index(lv,"warn")==0) next }
+      else { if (index(lv,"info")==0) next }
+      print
+    }' "$_f" 2>/dev/null | tail -n 300
+  fi
 }
 
 cmd_logstat() {

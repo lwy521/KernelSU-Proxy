@@ -151,8 +151,11 @@ do_kernel_update() {
   echo "【1/4】检查最新版本…"
   _chk=$(sh "$PXY" concord-check 2>&1)
   echo "$_chk" | tail -3
-  # concord-check 输出格式：LATEST <core版本> <tag>
-  _new=$(printf '%s' "$_chk" | sed -n 's/^LATEST [^ ]* //p' | head -1)
+  # concord-check 有两种输出：
+  #   LATEST <core版本> <tag>          已是最新
+  #   NEW <tag> <当前tag> <core版本>   有新版
+  # [FIX 2026-12-21] 原来只解析 LATEST 行，有新版(NEW)时反倒报"未获取到最新版本信息"
+  _new=$(printf '%s\n' "$_chk" | awk '/^LATEST /{print $3; exit} /^NEW /{print $2; exit}')
   _cur=$(grep '^TAG=' /data/adb/modules/ts_mcp_gateway/concord/installed.meta 2>/dev/null | cut -d= -f2)
   if [ -z "$_new" ]; then
     echo ""
@@ -171,14 +174,30 @@ do_kernel_update() {
   echo "【2/4】开始更新（下载约 32MB，需 1~2 分钟）…"
   echo "      下载地址：GitHub / 国内镜像（自动回退）"
   # 逐行透传 concord-update 的输出，能看到下载/校验/安装各阶段
-  sh "$PXY" concord-update 2>&1 | while IFS= read -r _l; do
-    echo "      $_l"
+  # [FIX 2026-12-21] 进度/重试是给界面解析的内部标记，终端里转成可读文字；同时落盘供成功判定
+  _updlog=/data/local/tmp/ts_action_kupd.log
+  rm -f "$_updlog" 2>/dev/null
+  sh "$PXY" concord-update 2>&1 | tee "$_updlog" | while IFS= read -r _l; do
+    case "$_l" in
+      __CC_PROGRESS__*) echo "      下载进度 ${_l##* }%" ;;
+      __CC_RETRY__*) echo "      版本获取失败，正在重试 ${_l##* }/2 次…" ;;
+      *) echo "      $_l" ;;
+    esac
   done
-  echo ""
-  echo "【3/4】校验并安装完成"
-  echo "【4/4】重启核心…"
-  sh "$PXY" restart >/dev/null 2>&1 &
-  echo "      （后台重启，几秒后生效）"
+  # [FIX 2026-12-21] 原来不管成败都报"校验并安装完成"，改成按成功标记判断
+  if grep -qE '^__(CC_OK|CC_SAME)__' "$_updlog" 2>/dev/null; then
+    echo ""
+    echo "【3/4】校验并安装完成"
+    echo "【4/4】重启核心…"
+    sh "$PXY" restart >/dev/null 2>&1 &
+    echo "      （后台重启，几秒后生效）"
+  else
+    echo ""
+    echo "⚠️ 更新未成功，请看上方提示"
+    rm -f "$_updlog" 2>/dev/null
+    return 1
+  fi
+  rm -f "$_updlog" 2>/dev/null
 }
 
 do_module_update() {

@@ -638,7 +638,9 @@ update_check_stats() {
     # concord 内核跟着 FlClash 官方 release 走（atom 不撞 API 限流）。
     #   tsnet 与 core 同包同批替换，不单独判版本，界面按「随内核」展示。
     _knew=0; _ktag=""
-    _cc=$(timeout 25 sh "$TS_MODDIR/config/proxy.sh" concord-check 2>/dev/null)
+    # 后台轮询用短超时、不重试（cc_latest_tag 默认 30s×3 会把这轮循环拖住）；
+    # 界面上的手动检查/更新才走 30s + 2 次重试。
+    _cc=$(CC_TAG_TRIES=1 CC_TAG_TIMEOUT=20 timeout 25 sh "$TS_MODDIR/config/proxy.sh" concord-check 2>/dev/null)
     case "$_cc" in
       NEW\ *) _knew=1; _ktag=$(echo "$_cc" | awk '{print $2}') ;;
     esac
