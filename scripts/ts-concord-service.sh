@@ -99,11 +99,16 @@ gen_adblock_rules() {
 }
 
 # 用户审核后「转正」的逃逸域名 → 放行规则（插在 RULE-SET 之前，优先级更高）
-# 用户审核后「转正」的逃逸域名 → 放行规则（插在 RULE-SET 之前，优先级更高）
 gen_escaped_allow() {
   _cf=$MOD/proxy/adblock/escaped-confirmed.list
   [ -f "$_cf" ] || return 1
   while IFS= read -r _d; do
+    case "$_d" in ''|'#'*) continue ;; esac
+    # 兼容旧数据：早期 escaped-sync 往这个文件里写的是 `DOMAIN-SUFFIX,x`，
+    #   直接再拼前缀会得到 DOMAIN-SUFFIX,DOMAIN-SUFFIX,x（规则永不命中）。
+    case "$_d" in DOMAIN-SUFFIX,*) _d=${_d#DOMAIN-SUFFIX,} ;; esac
+    # 域名里不该有空白：有就跳过，否则会写出坏 YAML 把整段规则顶掉
+    case "$_d" in *[[:space:]]*) continue ;; esac
     [ -n "$_d" ] || continue
     printf '  - DOMAIN-SUFFIX,%s,PROXY\n' "$_d"
   done < "$_cf"
@@ -254,7 +259,10 @@ URL_F=/data/local/tmp/ts_concord_url
 # 把 state 与登录链接抽出去单独存，避免日志轮转/清空后界面取不到
 keep_key_lines() {
   [ -f "$LOG" ] || return 0
-  _st=$(grep -oE 'state: [A-Za-z]+' "$LOG" 2>/dev/null | tail -1)
+  # [FIX 2026-12-25] 限定 [Tailscale](TAILSCALE) 前缀：裸 `state: X` 会把
+  #   `link state: interfaces.State{...}` 读成状态值 interfaces，写进
+  #   ts_concord_state 后界面会显示成一个不存在的状态。
+  _st=$(grep -oE '\[Tailscale\]\(TAILSCALE\) state: [A-Za-z]+' "$LOG" 2>/dev/null | tail -1)
   [ -n "$_st" ] && printf '%s\n' "${_st#state: }" > "$STATE_F" 2>/dev/null
   _u=$(grep -o 'https://login\.tailscale\.com/a/[a-z0-9]*' "$LOG" 2>/dev/null | tail -1)
   [ -n "$_u" ] && printf '%s\n' "$_u" > "$URL_F" 2>/dev/null

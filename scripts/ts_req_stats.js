@@ -12,6 +12,16 @@ const STATE = '/data/local/tmp/ts_req_state.json';
 const OUT = '/data/local/tmp/ts_req_stats.json';
 const src = process.argv[2];
 
+// [FIX 2026-12-25] 域名桶上限。
+//   原来 st.domains 只增不减：每访问一个新域名就多一个桶，实测累积到
+//   9993 个 / 486KB，而服务每 30 秒就把整个文件重写一遍 —— 等于每天往
+//   闪存写 1.4GB，文件本身还会一直涨下去。这里按累计流量保留前 500，
+//   被挤掉的域名只是丢掉明细，total 仍然是准确的。
+const MAX_DOMAINS = 500;
+// 输出也只给前 100 条：页面只渲染前几名，整份 426KB 的 JSON 既拖慢
+//   页面读取（原来走 ksu.exec 同步阻塞），也没人看得到后面的条目。
+const OUT_TOP = 100;
+
 function readJSON(p, dflt) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { return dflt; }
 }
@@ -23,6 +33,20 @@ function writeAtomic(p, obj) {
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch (e2) {}
   }
+}
+
+// 按累计流量从大到小保留前 max 个桶
+function pruneBuckets(obj, max) {
+  const keys = Object.keys(obj);
+  if (keys.length <= max) return obj;
+  const rows = keys.map(k => {
+    const b = obj[k] || {};
+    return { k, up: b.up || 0, down: b.down || 0 };
+  });
+  rows.sort((a, b) => (b.up + b.down) - (a.up + a.down));
+  const out = {};
+  for (let i = 0; i < max; i++) out[rows[i].k] = { up: rows[i].up, down: rows[i].down };
+  return out;
 }
 
 function pickName(c) {
@@ -84,6 +108,8 @@ function pickNode(c) {
   }
   // 只保留当前连接作为基线：已关闭连接的增量都已入桶
   st.conns = nextConns;
+  // 域名桶裁剪（见文件头 MAX_DOMAINS 说明）
+  st.domains = pruneBuckets(st.domains, MAX_DOMAINS);
 
   function sorted(obj) {
     return Object.keys(obj)
@@ -98,7 +124,7 @@ function pickNode(c) {
     since: st.since,
     total: { up: st.total.up, down: st.total.down },
     live: list.length,
-    domains: sorted(st.domains),
+    domains: sorted(st.domains).slice(0, OUT_TOP),
     nodes: sorted(st.nodes),
   });
 })();

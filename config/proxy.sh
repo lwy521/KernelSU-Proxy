@@ -417,20 +417,26 @@ gen_config() {
         echo "    behavior: classical"
         echo "    path: ./adblock/app-ad.list"
       fi
-      if [ -s "$MH/adblock/escaped-confirmed.list" ]; then
-        echo "  escaped-confirmed:"
-        echo "    type: file"
-        echo "    behavior: classical"
-        echo "    path: ./adblock/escaped-confirmed.list"
-      fi
     fi
     echo "rules:"
+    # [FIX 2026-12-25] 用户确认的逃逸域名先放行，优先级高于下面的 REJECT。
+    #   原来这条写成 `RULE-SET,escaped-confirmed,REJECT`，语义正好反了：
+    #   escaped-confirmed 是「确认误拦截、应当放行」的名单，concord 侧用的是
+    #   DOMAIN-SUFFIX,...,PROXY，mihomo 侧却把它当拒绝规则，两边行为相反。
+    #   而且该文件存的是裸域名，作为 classical rule-provider 也解析不了。
+    if [ -s "$MH/adblock/escaped-confirmed.list" ]; then
+      while IFS= read -r _ed; do
+        [ -n "$_ed" ] || continue
+        case "$_ed" in \#*) continue ;; esac
+        case "$_ed" in DOMAIN-SUFFIX,*) _ed=${_ed#DOMAIN-SUFFIX,} ;; esac
+        echo "  - DOMAIN-SUFFIX,$_ed,PROXY"
+      done < "$MH/adblock/escaped-confirmed.list"
+    fi
     emit_user_rules
     if [ -f "$MH/adblock/reject.txt" ] && [ -f "$MH/adblock/BanAD.list" ]; then
       echo "  - RULE-SET,adblock-domain,REJECT"
       echo "  - RULE-SET,adblock-classical,REJECT"
       [ -f "$MH/adblock/app-ad.list" ] && echo "  - RULE-SET,app-ad,REJECT"
-      [ -s "$MH/adblock/escaped-confirmed.list" ] && echo "  - RULE-SET,escaped-confirmed,REJECT"
     fi
     echo "  - IP-CIDR,100.64.0.0/10,TS-SOCKS,no-resolve"
     echo "  - IP-CIDR6,fd7a:115c:a1e0::/48,TS-SOCKS,no-resolve"
@@ -731,7 +737,9 @@ cmd_mesh_get() {
   # [2026-12-18] 状态统一以 tailnet_stats 写的 ts_tailnet.json 为准：
   #   新内核不再打印 "state: Xxx"，只 grep 日志会永远得到 Unknown（界面一直是黄色）。
   _live=$(sed -n 's/.*"State":"\([A-Za-z]*\)".*/\1/p' /data/local/tmp/ts_tailnet.json 2>/dev/null | head -1)
-  [ -z "$_live" ] && _live=$(grep -oE 'state: [A-Za-z]+' /data/local/tmp/ts-concord.log 2>/dev/null | tail -1 | sed 's/state: //')
+  # [FIX 2026-12-25] 兜底也要带 [Tailscale](TAILSCALE) 前缀：裸 `state: X` 会
+  #   匹配到 `link state: interfaces.State{...}`，把组网状态读成 interfaces。
+  [ -z "$_live" ] && _live=$(grep -oE '\[Tailscale\]\(TAILSCALE\) state: [A-Za-z]+' /data/local/tmp/ts-concord.log 2>/dev/null | tail -1 | awk '{print $NF}')
   [ -z "$_live" ] && _live=$(cat /data/local/tmp/ts_concord_state 2>/dev/null | head -1)
   [ -z "$_live" ] && _live=Unknown
   printf '%s\n' "$_live" > /data/local/tmp/ts_concord_state 2>/dev/null
@@ -911,8 +919,15 @@ cmd_escaped_sync() {
   _n=0
   while IFS= read -r _d; do
     [ -z "$_d" ] && continue
+    # [FIX 2026-12-25] 统一存纯域名。
+    #   原来这里写 `DOMAIN-SUFFIX,$_d`，而 escaped-action confirm 写的是裸域名，
+    #   同一个文件里混着两种格式：concord 侧再拼一次前缀就成了
+    #   `DOMAIN-SUFFIX,DOMAIN-SUFFIX,x`（规则永不命中），mihomo 侧当成
+    #   classical rule-provider 也解析不了。这里只写裸域名，前缀由消费方加。
+    case "$_d" in DOMAIN-SUFFIX,*) _d=${_d#DOMAIN-SUFFIX,} ;; esac
     grep -qxF "DOMAIN-SUFFIX,$_d" "$_c" 2>/dev/null && continue
-    echo "DOMAIN-SUFFIX,$_d" >> "$_c"
+    grep -qxF "$_d" "$_c" 2>/dev/null && continue
+    echo "$_d" >> "$_c"
     _n=$((_n + 1))
   done < "$_l"
   : > "$_l" 2>/dev/null
@@ -939,7 +954,8 @@ cmd_ts_status() {
 cmd_ts_netcheck() {
   if concord_running 2>/dev/null; then
     echo "NETCHECK: concord 模式（组网状态由 tsnet 管理）"
-    grep -oE 'state: [A-Za-z]+' /data/local/tmp/ts-concord.log 2>/dev/null | tail -1
+    # [FIX 2026-12-25] 同 mesh-get：限定前缀，避免读到 link state: interfaces
+    grep -oE '\[Tailscale\]\(TAILSCALE\) state: [A-Za-z]+' /data/local/tmp/ts-concord.log 2>/dev/null | tail -1
     return 0
   fi
   ts_cli netcheck 2>/dev/null | sed -n 's/^\t\* /  /p; s/^\t\t\- /  /p' | head -20
@@ -1611,7 +1627,11 @@ cmd_escaped_collect() {
         # 已确认 / 已忽略的不再进待审
         grep -qxF "$_d" "$ESC_CONFIRMED" 2>/dev/null && continue
         grep -qxF "$_d" "$ESC_IGNORED" 2>/dev/null && continue
-        _old=$(sed -n "s/^${_d}|\([0-9]*\)|.*/\1/p" "$ESC_PENDING" 2>/dev/null | head -1)
+        # [FIX 2026-12-25] 原来用 sed 正则 `^${_d}|...`，而 $_d 是日志里抽出来的
+        #   域名，`.` 在正则里是通配符：待审列表里同时有 a.example.com 和
+        #   axexamplexcom 时，查前者会命中后者，计数被写错。改用 awk 按字段
+        #   精确比对（$1==d 是字符串相等，不走正则）。
+        _old=$(awk -F'|' -v d="$_d" '$1==d{print $2; exit}' "$ESC_PENDING" 2>/dev/null)
         if [ -n "$_old" ]; then
           _n=$((_old+1))
           awk -F'|' -v OFS='|' -v d="$_d" -v n="$_n" '$1==d{$2=n} {print}' \
@@ -1757,7 +1777,10 @@ cmd_adblock_source_add() {
 
 cmd_adblock_source_update() {
   _id=${2:-}
-  [ -n "$_id" ] || { echo "__ADBLOCK_BAD__"; return 1; }
+  # [FIX 2026-12-25] id 会拼进 grep 正则和 awk 字段比对，必须先限定字符集。
+  #   原来只判非空：传个 `a.b` 进来，`^a.b|` 会匹配到 `axb|`，
+  #   检查通过但 awk 的 $1==id 一行都改不到，接口却返回成功。
+  case "$_id" in ''|*[!a-z0-9-]*) echo "__ADBLOCK_BAD__"; return 1 ;; esac
   _n=${3:-}; _u=${4:-}
   _b=${5:-domain}; _f=${6:-yaml}; _i=${7:-86400}; _en=${8:-1}; _note=${9:-}
   [ -f "$ADBLOCK_FILE" ] && grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null \
@@ -1780,6 +1803,9 @@ cmd_adblock_source_update() {
 
 cmd_adblock_source_delete() {
   _id=${2:-}
+  # [FIX 2026-12-25] 同 update：id 直接进 `grep -v "^${_id}|"`，
+  #   含正则元字符时会误删别的源（数据丢失）。
+  case "$_id" in ''|*[!a-z0-9-]*) echo "__ADBLOCK_BAD__"; return 1 ;; esac
   [ -f "$ADBLOCK_FILE" ] && grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null \
     || { echo "__ADBLOCK_NOTFOUND__"; return 1; }
   _tmp=$ADBLOCK_FILE.tmp.$$
@@ -1797,6 +1823,8 @@ cmd_adblock_source_delete() {
 cmd_adblock_source_toggle() {
   _id=${2:-}; _en=${3:-}
   case "$_en" in 0|1) ;; *) _en=1 ;; esac
+  # [FIX 2026-12-25] 同 update：id 限定字符集后再拼正则。
+  case "$_id" in ''|*[!a-z0-9-]*) echo "__ADBLOCK_BAD__"; return 1 ;; esac
   [ -f "$ADBLOCK_FILE" ] && grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null \
     || { echo "__ADBLOCK_NOTFOUND__"; return 1; }
   _tmp=$ADBLOCK_FILE.tmp.$$

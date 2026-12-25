@@ -617,10 +617,17 @@ function toast(m,k,dur){
 // [FIX 2026-12-19] 原来只转 & < >，不转引号。一旦有人把 esc() 用在属性里
 //   （title="'+esc(x)+'"），内容含 " 就能逃出属性 → 注入。多转两个引号成本为零。
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+/* [FIX 2026-12-25] shell 单引号转义。
+   原来好几处命令是把变量直接塞进双引号里（'... "'+v+'" ...'），只去掉双引号
+   或干脆不处理：订阅地址、节点名、DNS 服务器、主机名、广告源 id 都能把
+   $(...) / 反引号 / 分号带进命令行。节点名尤其危险 —— 它来自订阅文件，
+   机场在节点名里写 ";reboot;#" 之类，用户点一下「固定节点」就执行了。
+   统一改成单引号包裹 + 内部单引号转义，shell 不会再做任何展开。 */
+function shq(s){return "'"+String(s==null?'':s).replace(/'/g,"'\\''")+"'"}
 // WebUI 无 window.open；用 root shell 交给系统浏览器打开（登录链接等外链）
 function openUrl(u){
   if(!u)return;
-  run('am start -a android.intent.action.VIEW -d "'+u+'"',8000).then(function(){
+  run('am start -a android.intent.action.VIEW -d '+shq(u),8000).then(function(){
     toast('已在浏览器打开','ok');
   }).catch(function(){
     toast('请手动复制链接','bad');
@@ -2449,7 +2456,7 @@ function setFixedNode(name){
   var cur=(statusInfo&&statusInfo.px&&statusInfo.px.FIXED)||'';
   var target=(name===cur)?'auto':name;
   toast(target==='auto'?'切换为自动选择…':'切换到 '+name+'…');
-  run('sh '+M+'/config/proxy.sh fixed-node "'+target+'"',20000).then(function(r){
+  run('sh '+M+'/config/proxy.sh fixed-node '+shq(target),20000).then(function(r){
     var o=(r.stdout||'');
     if(o.indexOf('__FIXED_OK__')>=0||o.indexOf('__FIXED_AUTO__')>=0){
       toast(target==='auto'?'已恢复自动':'已切换到 '+target,'ok');
@@ -2738,7 +2745,7 @@ function applyNodeMenu(){
   closeNodeMenu();
   try{renderNodes()}catch(e){}
   if(_newMode&&_newMode!==_curMode){ try{setProxyMode(_newMode)}catch(e){} }
-  run('sh '+M+'/config/proxy.sh fixed-node "'+(fn||'auto')+'"',15000).then(function(r){
+  run('sh '+M+'/config/proxy.sh fixed-node '+shq(fn||'auto'),15000).then(function(r){
     var out=(r.stdout||'');
     if(out.indexOf('__FIXED_OK__')>=0||out.indexOf('__FIXED_AUTO__')>=0){
       toast(fn?('已固定：'+fn):'已恢复自动选择','ok');
@@ -2819,7 +2826,7 @@ function applySubEdit(){
   run('sh '+M+'/config/proxy.sh autoupdate '+on,15000).then(function(){
     return run('sh '+M+'/config/proxy.sh set-interval '+iv,15000);
   }).then(function(){
-    return run('sh '+M+'/config/proxy.sh sub "'+u.replace(/"/g,'')+'"',90000);
+    return run('sh '+M+'/config/proxy.sh sub '+shq(u),90000);
   }).then(function(r){
     var out=(r.stdout||'');
     toast(out.indexOf('mihomo ready')>=0?'订阅已更新':'订阅更新失败', out.indexOf('mihomo ready')>=0?'ok':'bad');
@@ -3272,9 +3279,12 @@ var _reqBusy=false;
 function loadReqStats(){
   if(_reqBusy)return;
   _reqBusy=true;
-  run('cat /data/local/tmp/ts_req_stats.json 2>/dev/null',8000).then(function(r){
+  // [FIX 2026-12-25] 改用 ksu.io 直读。
+  //   原来走 run('cat ...')，那是 ksu.exec：每次都要起 root shell、排队 bridge，
+  //   而这份 JSON 现在有几百 KB（域名桶裁剪前实测 426KB），同步阻塞会把页面卡住。
+  readFileP('/data/local/tmp/ts_req_stats.json',8000).then(function(txt){
     var d=null;
-    try{ d=JSON.parse(r.stdout||''); }catch(e){ d=null; }
+    try{ d=JSON.parse(txt||''); }catch(e){ d=null; }
     renderReqStats(d);
   }).catch(function(){}).then(function(){_reqBusy=false});
 }
@@ -3483,7 +3493,7 @@ function renderAdSources(){
   });
 }
 function toggleAdSource(id,en){
-  run('sh '+M+'/config/proxy.sh adblock-source-toggle "'+id+'" '+en,10000).then(function(r){
+  run('sh '+M+'/config/proxy.sh adblock-source-toggle '+shq(id)+' '+en,10000).then(function(r){
     if((r.stdout||'').indexOf('__ADBLOCK_OK__')>=0){
       toast(en?'已启用':'已停用','ok');
       renderAdSources(); refreshAdSourceCount();
@@ -3613,7 +3623,7 @@ function renderEscaped(){
 }
 function escapedAct(domain,act){
   var label={confirm:'转正',ignore:'忽略',drop:'删除'}[act]||act;
-  run('sh '+M+'/config/proxy.sh escaped-action "'+domain+'" "'+act+'"',10000).then(function(r){
+  run('sh '+M+'/config/proxy.sh escaped-action '+shq(domain)+' '+shq(act),10000).then(function(r){
     if((r.stdout||'').indexOf('__ESC_OK__')>=0){
       toast('已'+label,'ok');
       renderEscaped();
@@ -3848,7 +3858,7 @@ function saveMesh(){
     }
   }catch(e){}
   p.then(function(){
-    return run('sh '+M+'/config/proxy.sh mesh-set '+en+' "'+hn+'" '+ar+' '+el+' "'+ak+'"',25000);
+    return run('sh '+M+'/config/proxy.sh mesh-set '+en+' '+shq(hn)+' '+ar+' '+el+' '+shq(ak),25000);
   }).then(function(r){
     var o=(r.stdout||'');
     if(o.indexOf('__MESH_OK__')>=0){
@@ -4000,16 +4010,19 @@ function saveDnsFull(){
             'USESYSHOSTS='+_c('dnsUsh'),
             'RULES='+_c('dnsRules'),
             'PREFERH3='+_c('dnsH3'),
-            'CACHE='+_v('dnsCache'),
-            'MODE='+_v('dnsMode'),
-            'FILTERMODE='+_v('dnsFMode'),
-            'LISTEN='+_v('dnsListen'),
-            'FAKE4='+(_v('dnsFake4')||'198.19.0.1/16'),
-            'FAKE6='+(_v('dnsFake6')||'fdfe:dcba:9876::/64'),
-            'NS="'+(d.NS||'')+'"',
-            'FILTER="'+(d.FILTER||'')+'"'];
-  if(d.PNS)args.push('PNS="'+d.PNS+'"');
-  if(d.DNS)args.push('DNS="'+d.DNS+'"');
+            // [FIX 2026-12-25] 值一律走 shq：这些输入框（尤其是 nameserver /
+            //   fake-ip-filter 列表）用户可能粘贴带 $() 或分号的文本，
+            //   原来直接塞进双引号里会被 shell 展开。
+            'CACHE='+shq(_v('dnsCache')),
+            'MODE='+shq(_v('dnsMode')),
+            'FILTERMODE='+shq(_v('dnsFMode')),
+            'LISTEN='+shq(_v('dnsListen')),
+            'FAKE4='+shq(_v('dnsFake4')||'198.19.0.1/16'),
+            'FAKE6='+shq(_v('dnsFake6')||'fdfe:dcba:9876::/64'),
+            'NS='+shq(d.NS||''),
+            'FILTER='+shq(d.FILTER||'')];
+  if(d.PNS)args.push('PNS='+shq(d.PNS));
+  if(d.DNS)args.push('DNS='+shq(d.DNS));
   toast('保存中，核心将重启…');
   run('sh '+M+'/config/proxy.sh dns-set2 '+args.join(' '),90000).then(function(r){
     if((r.stdout||'').indexOf('__DNS_OK__')>=0){

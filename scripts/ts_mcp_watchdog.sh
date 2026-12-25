@@ -33,6 +33,9 @@ CORE_PORT=${TS_CORE_PORT:-9090}
 # 现加入指数退避的自动重启，避免服务起不来时形成重启风暴。
 SVC=${WD_SVC:-/data/adb/service.d/ts-mcp-service.sh}
 SVC_LOG=/data/local/tmp/ts-mcp-service.log
+# [FIX 2026-12-25] DEGRADED 自愈要用：核心卡死时重启核心本身，
+#   而不是把整个服务拉倒（服务进程是好的，重启它只会多断一次网）。
+CONCORD_CTL=${WD_CONCORD_CTL:-/data/adb/modules/ts_mcp_gateway/scripts/ts-concord-service.sh}
 RESTART_SETTLE=${WD_SETTLE:-30}          # 重启后最长等待秒数（上限）
 RESTART_MIN_WAIT=${WD_MIN_WAIT:-10}       # 最短等待期，期内不判失败（防启动初期误判）
 RESTART_STEPS=${WD_RESTART_STEPS:-60 120 300 900 1800}   # 连续失败的退避阶梯
@@ -62,30 +65,65 @@ proc_tok() {
 }
 
 # ---- 单例保护：已有存活 watchdog 则本次退出 ----
+# [FIX 2026-12-25] 原来「读 WD_LOCK → 判断 → 写 WD_LOCK」三步之间没有互斥：
+#   service.sh 每次执行都会拉起一个 watchdog，服务反复重启时会同时起两个，
+#   双双读到空锁、双双写入、双双跑起来（实测见过 9031/12787 并存）。
+#   两个 watchdog 各自拉起服务实例，是「服务关不掉 / 多实例」的源头。
+#   改为 mkdir 原子占位：同一时刻只有一个实例能进入临界区。
+WD_MUTEX=/data/local/tmp/.ts_wd_starting
 _me=$(proc_tok $$)
 if [ -n "$_me" ]; then
-  _cur=$(cat "$WD_LOCK" 2>/dev/null)
-  if [ -n "$_cur" ] && [ "$_cur" != "$_me" ]; then
-    _cp=${_cur%%:*}
-    if [ "$(proc_tok "$_cp" 2>/dev/null)" = "$_cur" ]; then
-      # 假死检测：心跳超过 3 倍轮询间隔未更新（Doze 冻结等）则抢占
-      _hb=$(cat "$HB_FILE" 2>/dev/null)
-      _nowsec=$(date +%s)
-      case "$_hb" in ''|*[!0-9]*) _hb=0 ;; esac
-      if [ "$_hb" -gt 0 ] && [ $((_nowsec - _hb)) -gt "$STALE_SEC" ]; then
-        kill -TERM "$_cp" 2>/dev/null
-        sleep 2
-        kill -KILL "$_cp" 2>/dev/null
-        rm -f "$HB_FILE" 2>/dev/null
-        echo "[$(ts)] [watchdog] STALE_LOCK: pid=$_cp hb $((_nowsec - _hb))s old (>${STALE_SEC}s), preempted" >> "$LOG"
+  # 互斥目录若被 kill -9 残留，超过 60s 就清掉，否则后续实例永远进不来
+  if [ -d "$WD_MUTEX" ]; then
+    _mt=$(stat -c %Y "$WD_MUTEX" 2>/dev/null | tr -cd '0-9')
+    _nw=$(date +%s)
+    if [ -n "$_mt" ] && [ $((_nw - _mt)) -gt 60 ]; then rm -rf "$WD_MUTEX" 2>/dev/null; fi
+  fi
+  _got=0; _w=0
+  while [ "$_w" -lt 25 ]; do
+    if mkdir "$WD_MUTEX" 2>/dev/null; then _got=1; break; fi
+    sleep 0.2; _w=$((_w + 1))
+  done
+  if [ "$_got" -eq 1 ]; then
+    _cur=$(cat "$WD_LOCK" 2>/dev/null)
+    if [ -n "$_cur" ] && [ "$_cur" != "$_me" ]; then
+      _cp=${_cur%%:*}
+      if [ "$(proc_tok "$_cp" 2>/dev/null)" = "$_cur" ]; then
+        # 假死检测：心跳超过 3 倍轮询间隔未更新（Doze 冻结等）则抢占
+        _hb=$(cat "$HB_FILE" 2>/dev/null)
+        _nowsec=$(date +%s)
+        case "$_hb" in ''|*[!0-9]*) _hb=0 ;; esac
+        if [ "$_hb" -gt 0 ] && [ $((_nowsec - _hb)) -gt "$STALE_SEC" ]; then
+          kill -TERM "$_cp" 2>/dev/null
+          sleep 2
+          kill -KILL "$_cp" 2>/dev/null
+          rm -f "$HB_FILE" 2>/dev/null
+          echo "[$(ts)] [watchdog] STALE_LOCK: pid=$_cp hb $((_nowsec - _hb))s old (>${STALE_SEC}s), preempted" >> "$LOG"
+        else
+          rmdir "$WD_MUTEX" 2>/dev/null
+          exit 0
+        fi
       else
-        exit 0
+        # 锁里的 pid 已死：直接接管
+        :
       fi
     fi
+    printf '%s\n' "$_me" > "$WD_LOCK" 2>/dev/null
+    printf '%s\n' "$(date +%s)" > "$HB_FILE" 2>/dev/null
+    rmdir "$WD_MUTEX" 2>/dev/null
+    # [FIX 2026-12-25] TERM/INT/HUP 必须自己退出。
+    #   原来四者共用一个 trap：`'rm -f "$WD_LOCK" "$HB_FILE"'`，
+    #   收到 TERM 只删了锁文件、没有 exit，shell 处理完 trap 继续跑主循环 ——
+    #   于是 action.sh 的 `kill -TERM $watchdog_pid` 永远杀不死 watchdog，
+    #   它被删了锁还活着，回头又把刚停掉的服务拉起来。
+    #   实测：20263 这个实例被 TERM 后锁文件消失了，进程却一直活到第二天早上。
+    #   这就是「点了关闭服务，过一会儿又自己跑起来」的真正原因。
+    trap 'rm -f "$WD_LOCK" "$HB_FILE" 2>/dev/null; exit 0' INT TERM HUP
+    trap 'rm -f "$WD_LOCK" "$HB_FILE" 2>/dev/null' EXIT
+  else
+    # 5 秒内拿不到互斥权：说明有别的实例正在初始化，本次退出
+    exit 0
   fi
-  printf '%s\n' "$_me" > "$WD_LOCK" 2>/dev/null
-  printf '%s\n' "$(date +%s)" > "$HB_FILE" 2>/dev/null
-  trap 'rm -f "$WD_LOCK" "$HB_FILE" 2>/dev/null' EXIT INT TERM HUP
 fi
 
 # v6.5: 启动即硬化自身（循环内的那份要等满一个 INTERVAL 才轮到）
@@ -126,12 +164,20 @@ probe3() {
 #   但由调用侧用 UNKNOWN_MAX 控制最多延后几次，避免永久不重启。
 svc_just_started() {
   if [ ! -f "$MAIN" ]; then
+    # [FIX 2026-12-25] 这里原来 return 0（当作「刚启动」）。
+    #   问题：调用侧是 `if svc_just_started; then _defer=1; unknown_n=0
+    #         elif [ "$SVC_MTIME_UNKNOWN" -eq 1 ]; then ...`
+    #   第一个分支一旦命中，unknown_n 就被清零，后面的 UNKNOWN_MAX 兜底
+    #   永远走不到 —— 状态文件不存在时 watchdog 会无限期「延后重启」。
+    #   实测：02:50–04:55 连续 11 小时每两分钟打一条 "restart deferred
+    #   (service started within 90s)"，而服务 23:04 就已经停了。
+    #   改成 return 1（不延后），让调用侧去数 UNKNOWN_MAX，最多延后 3 轮。
     SVC_MTIME_UNKNOWN=1
-    return 0
+    return 1
   fi
   _mt=$(stat -c "%Y" "$MAIN" 2>/dev/null)
   case "$_mt" in
-    ''|*[!0-9]*) SVC_MTIME_UNKNOWN=1; return 0 ;;
+    ''|*[!0-9]*) SVC_MTIME_UNKNOWN=1; return 1 ;;
   esac
   SVC_MTIME_UNKNOWN=0
   [ $(( $(date +%s) - _mt )) -le "$STARTUP_GRACE" ]
@@ -239,7 +285,15 @@ UNKNOWN_MAX=${WD_UNKNOWN_MAX:-3}
 unknown_n=0
 SVC_MTIME_UNKNOWN=0
 while :; do
-  sleep "$INTERVAL"
+  # [FIX 2026-12-25] 后台 sleep + wait，让 trap 能立刻响应。
+  #   前台 `sleep 120` 期间收到 TERM，toybox sh 要等 sleep 跑完才处理 trap
+  #   （实测 kill -TERM 后 3 秒进程还在），于是「关闭服务」要等最多 2 分钟
+  #   才真正停住；这期间 watchdog 很可能已经抢在 trap 之前把服务拉起来了。
+  #   改用后台 sleep：wait 会被信号打断，trap 立即执行。
+  sleep "$INTERVAL" &
+  _wd_sleep=$!
+  wait $_wd_sleep 2>/dev/null
+  _wd_sleep=
   round=$((round+1))
   st=$(head -n1 "$MAIN" 2>/dev/null)
   att=$(head -n1 "$ATTEMPT" 2>/dev/null)
@@ -385,9 +439,25 @@ while :; do
         fails=0
       else
         fails=$((fails+1))
-        if [ "$fails" -ge 2 ]; then
-          echo "[$(ts)] [watchdog] DEGRADED x$fails: $reason (main=$st attempt=$att)" >> "$LOG"
+        # [FIX 2026-12-25] DEGRADED 原来只打日志、永不重启。
+        #   实测 20:04–20:50 连续 46 分钟每 4 分钟报一次「核心 API 端口在但
+        #   端到端探测失败」，核心一直卡死、代理全程不通 —— 自愈等于没有。
+        #   改为连续 3 轮（约 6 分钟）后重启核心；重启走退避，防重启风暴。
+        if [ "$fails" -ge 3 ] && [ "$(date +%s)" -ge "$next_restart" ]; then
+          echo "[$(ts)] [watchdog] DEGRADED x$fails 持续，重启核心: $reason (main=$st)" >> "$LOG"
           fails=0
+          if [ -x "$CONCORD_CTL" ]; then
+            sh "$CONCORD_CTL" restart >> "$SVC_LOG" 2>&1
+            echo "[$(ts)] [watchdog] core restart issued" >> "$LOG"
+          else
+            echo "[$(ts)] [watchdog] WARN: $CONCORD_CTL missing, cannot restart core" >> "$LOG"
+          fi
+          rfail=$((rfail + 1))
+          _d=$(restart_delay "$rfail")
+          next_restart=$(( $(date +%s) + _d ))
+          echo "[$(ts)] [watchdog] core restart backoff ${_d}s (level=$rfail)" >> "$LOG"
+        elif [ "$fails" -ge 2 ]; then
+          echo "[$(ts)] [watchdog] DEGRADED x$fails: $reason (main=$st attempt=$att)" >> "$LOG"
         fi
       fi ;;
   esac

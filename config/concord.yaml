@@ -9,9 +9,12 @@ interface-name: wlan0
 allow-lan: true
 bind-address: "*"
 mode: rule
-# [2026-12-15] info 会给每条连接写一行日志（实测约 2.5MB/小时），
-#   改成 warning 只留告警，省掉大量磁盘 IO 和字符串格式化开销。
-#   排查问题时可临时调回 info。
+# [2026-12-25] 这里必须是 info，不能按上面那段旧注释改成 warning：
+#   逃逸审核（proxy.sh escaped-collect）靠核心打印的
+#     [INFO] [TCP] ... match RuleSet(x) using REJECT
+#   来提取「被广告规则拦掉、但用户可能想放行」的域名。warning 级别下这行
+#   根本不输出，待审列表会永远是空的。
+#   代价是日志约 2.5MB/小时，ts-concord-service.sh 的 rotate_log 会保住最后 1MB。
 log-level: info
 ipv6: true
 external-controller: 127.0.0.1:9090
@@ -31,6 +34,7 @@ mesh:
     hostname: PLR110
     accept-routes: true
     exit-node-allow-lan-access: true
+    auth-key: tskey-auth-k81z775Ksq11CNTRL-V5dGwLcXyRPNseFqpDuzQPkVxESJKCYj1
     state-dir: tailscale
 dns:
   enable: true
@@ -45,6 +49,18 @@ dns:
     - "*.lan"
     - "*.local"
     - localhost.*
+    # [2026-12-25] Tailscale 控制平面必须解析成真实 IP。
+    #   fake-ip 模式下 controlplane.tailscale.com 会拿到 198.19.x.x 假地址，
+    #   tsnet 连不上控制平面，NetworkProfile 一直是空的，
+    #   状态在 NoState -> NeedsLogin 之间循环，state 文件也永远只有 machinekey。
+    - "+.tailscale.com"
+    - "+.tailscale.io"
+  # [2026-12-25] 必须先有 default-nameserver：concord 要用它解析上面 DoH 的域名，
+  #   没有它就会退回系统 DNS，而系统 DNS 对 controlplane.tailscale.com 返回的是
+  #   污染地址（实测 192.0.2.x，TEST-NET 保留段），tsnet 连不上控制平面。
+  default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
   nameserver:
     - https://dns.alidns.com/dns-query
     - https://doh.pub/dns-query
@@ -52,9 +68,21 @@ dns:
     - https://dns.alidns.com/dns-query
 
 sniffer:
+  # [FIX 2026-12-25] 恢复 true。
+  #   之前为了排查「Tailscale 登录收不到回调」临时关掉做对照实验，查清是
+  #   sniffer 改写了 login.tailscale.com 的目的地址后，已经在下面加了
+  #   skip-domains 把 tailscale 域名排除掉，这里就应该开回来：
+  #   关掉之后 HTTP/QUIC 流量拿不到域名，广告规则只能按 IP 匹配，拦截率明显下降。
   enable: true
   force-dns-mapping: true
   parse-pure-ip: true
+  # [2026-12-25] Tailscale 控制平面不能被嗅探改写。
+  #   tsnet 的登录流程依赖对 login.tailscale.com 的原始 TLS 连接，
+  #   被 sniffer 改写目的地址后登录回调收不到，表现为「授权成功但 state 只有
+  #   machinekey、状态停在 NeedsLogin」。实测跳过这两个域名后登录恢复正常。
+  skip-domains:
+    - '+.tailscale.com'
+    - '+.tailscale.io'
   sniff:
     HTTP:
       ports: [80, 8080]
@@ -65,7 +93,7 @@ sniffer:
       ports: [443]
 
 tun:
-  enable: true
+  enable: false
   # [2026-12-15] concord 的 TUN 只实现 system 一种（crates/tun），
   #   gvisor/mixed/mips 是 mihomo 的概念，写在这里不会生效。
   stack: system
@@ -97,7 +125,7 @@ listeners:
 proxy-providers:
   sub:
     type: http
-    url: "https://your-provider.example/subscribe?token=YOUR_TOKEN"   # 填入你自己的订阅地址
+    url: "https://jsjc.cfd/api/v1/client/subscribe?token=8f956d1f2176ced3e746f578167dfae3"
     interval: 21600
     path: ./providers/sub.yaml
     health-check:
@@ -146,6 +174,13 @@ rules:
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT
+  # [2026-12-25] Tailscale 控制平面必须走本地网络。
+  #   tsnet 是核心内部组件，它的登录轮询 / DERP 如果被 TUN 捕获后又走代理，
+  #   会形成回路（核心→TUN→核心→代理→控制平面），登录回调收不到，
+  #   表现为「浏览器授权成功、后台能看到设备，但 state 只有 machinekey、状态停在 NeedsLogin」。
+  - DOMAIN-SUFFIX,tailscale.com,DIRECT
+  - DOMAIN-SUFFIX,tailscale.io,DIRECT
+  - DOMAIN-KEYWORD,tailscale,DIRECT
   # >>> ADBLOCK_ALLOW（逃逸审核里「转正」的域名，放行；由 ts-concord-service.sh 生成）
   # <<< ADBLOCK_ALLOW
   # >>> ADBLOCK_RULES（由 ts-concord-service.sh 按 proxy/adblock-sources.conf 生成）

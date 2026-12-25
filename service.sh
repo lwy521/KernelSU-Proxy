@@ -76,6 +76,23 @@ _sdv=$(grep -m1 '^SERVICE_D_VER=' "$SRC_SVC" 2>/dev/null | cut -d= -f2 | tr -cd 
 [ -n "$_sdv" ] && SERVICE_D_VER=$_sdv
 log "service.d version: $SERVICE_D_VER"
 svc_ver() { grep -m1 '^SERVICE_D_VER=' "$1" 2>/dev/null | cut -d= -f2 | tr -cd '0-9.'; }
+# 版本比较：$1 严格大于 $2 时返回 0。
+# [FIX 2026-12-25] 原来用 `printf ... | sort -V | tail -1`，但 Android 的
+#   toybox sort 不支持 -V（实测 1.9 / 1.10 / 2.0 原样输出，等于按字典序），
+#   于是 1.9 会被判成比 1.10 新 —— 「现场版本更高就保留现场」这条保护
+#   在 1.9 vs 1.10 这种跨位版本上会判反，用内置旧版覆盖现场补丁。
+#   改成 awk 逐段比数字，toybox 与 GNU 结果一致。
+ver_gt() {
+  [ "$1" = "$2" ] && return 1
+  awk -F. -v a="$1" -v b="$2" 'BEGIN{
+    n = split(a, x, "."); m = split(b, y, ".")
+    for (i = 1; i <= n || i <= m; i++) {
+      if ((x[i] + 0) > (y[i] + 0)) exit 0
+      if ((x[i] + 0) < (y[i] + 0)) exit 1
+    }
+    exit 1
+  }'
+}
 if [ -f "$SRC_SVC" ]; then
   SMD5=$(md5sum "$SRC_SVC" 2>/dev/null | cut -d' ' -f1)
   DMD5=$(md5sum "$DST_SVC" 2>/dev/null | cut -d' ' -f1)
@@ -85,8 +102,7 @@ if [ -f "$SRC_SVC" ]; then
   else
     SV_=$(svc_ver "$SRC_SVC"); DV_=$(svc_ver "$DST_SVC")
     # 现场版本更高 → 保留现场（有人在现场打了更新的补丁）
-    if [ -n "$SV_" ] && [ -n "$DV_" ] && [ "$DV_" != "$SV_" ] && \
-       [ "$(printf '%s\n%s\n' "$SV_" "$DV_" | sort -V | tail -1)" = "$DV_" ]; then
+    if [ -n "$SV_" ] && [ -n "$DV_" ] && ver_gt "$DV_" "$SV_"; then
       log "KEEP local service.d (v$DV_ > builtin v$SV_), not overwriting"
     else
       TMP_SVC=$DST_SVC.tmp.$$

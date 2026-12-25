@@ -92,6 +92,17 @@ do_start() {
 do_restart() {
   log "menu: restart"
   echo "重启服务…"
+  # [FIX 2026-12-25] 必须先停 watchdog，和 do_stop 一样。
+  #   原来这里只 kill 服务进程：服务的 _cleanup 会写 STOPPED 并放锁，watchdog
+  #   看到 STOPPED 立刻走它自己的 do_restart —— 于是「菜单重启」和「watchdog 重启」
+  #   同时拉起两个服务实例，抢 9090 与 TUN 路由，表现为刚重启就断网。
+  #   service.sh 启动时会重新拉起 watchdog，所以这里停掉是安全的。
+  _wp=$(cat /data/local/tmp/ts_mcp_watchdog.lock 2>/dev/null)
+  _wp=${_wp%%:*}
+  if [ -n "$_wp" ] && [ -r "/proc/$_wp/stat" ]; then
+    kill -TERM "$_wp" 2>/dev/null
+    echo "  已暂停看门狗（pid=$_wp）"
+  fi
   P=$(cat /data/adb/tailscale/ts-mcp.lock.d/pid 2>/dev/null)
   [ -n "$P" ] && kill -TERM "$P" 2>/dev/null
   # [FIX 2026-12-19] 原来固定 sleep 2 就强删锁目录。
@@ -262,6 +273,12 @@ while [ "$_KEEP" -eq 1 ]; do
     elif IFS= read -r -t 0.03 _ev <&5; then :
     elif IFS= read -r -t 0.03 _ev <&6; then :
     else
+      # [FIX 2026-12-25] 这里必须休眠一下。
+      #   正常情况四个 read 各等 0.03s，一轮约 0.12s；但只要某个 getevent 进程
+      #   退出（设备不存在 / 权限不足 / 被 kill），对应 FIFO 的写端就关闭了，
+      #   read 会立刻返回 EOF 而不再等待 —— 四个 fd 全 EOF 时这个 while 会变成
+      #   无延迟空转，把一个大核吃满。实测换机型时 event0/event4 可能不存在。
+      sleep 0.03
       read -r _now_u _ < /proc/uptime; _now_u=${_now_u%.*}
       _el=$(( _now_u - _start_ts ))
       if [ "$_el" -ge "$IDLE_TIMEOUT" ]; then

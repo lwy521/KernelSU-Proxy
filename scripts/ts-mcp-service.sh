@@ -381,7 +381,16 @@ peer_alive() {
 #   这比探针更直接：反映的是核心认可的通断，不依赖对端是否可达。
 tailnet_alive() {
   local st
-  st=$(grep -oE 'state: [A-Za-z]+' /data/local/tmp/ts-concord.log 2>/dev/null | tail -1 | sed 's/state: //')
+  # [FIX 2026-12-25] 两处修正：
+  #   1) 只扫尾部 512KB。原来 grep 整个 ts-concord.log（实测 2.1MB，轮转上限
+  #      5MB），而这个函数在 e2e 失败时每轮都调，日志涨满后是无谓的 IO。
+  #   2) 状态行必须带 [Tailscale](TAILSCALE) 前缀。原来用裸 `state: [A-Za-z]+`，
+  #      会把 `[Tailscale](TAILSCALE) link state: interfaces.State{...}` 里的
+  #      `state: interfaces` 当成组网状态 —— 实测日志里确实有这一行。
+  #      一旦它成为最后一条匹配，L3 判据就得到 sr=1，配合「对端可达」会走
+  #      "tailnet abnormal but peer reachable -> restart core"，白白重启一次核心。
+  st=$(tail -c 524288 /data/local/tmp/ts-concord.log 2>/dev/null \
+    | grep -oE '\[Tailscale\]\(TAILSCALE\) state: [A-Za-z]+' | tail -1 | awk '{print $NF}')
   [ "$st" = "Running" ]
 }
 
@@ -1030,10 +1039,14 @@ start_tailscaled() {
   fi
   _ts_prev=$(cat "$TS_PIDFILE" 2>/dev/null)
   # P0-3: setsid 孤儿化；E-2: `--` 隔离 setsid 与程序参数
-  # [2026-12-15] 不再开 --socks5-server：反代下线后没有消费者，
-  #   少一个本地监听面。组网功能本身不依赖它。
+  # [FIX 2026-12-25] 这里必须保留 --socks5-server。
+  #   2026-12-15 以「反代下线后没有消费者」为由把它去掉了，但 mihomo 模式下
+  #   gen_config 生成的规则是 `IP-CIDR,100.64.0.0/10,TS-SOCKS`，而 TS-SOCKS
+  #   指向 127.0.0.1:1080 —— 端口没人听，整条组网在 mihomo 模式下是断的
+  #   （concord 模式不走这条路，所以一直没暴露）。只监听回环，不对外。
   setsid -- "$TS_BIN" $_tun_args \
     --statedir="$TS_STATE" --socket="$TS_SOCK" \
+    --socks5-server=127.0.0.1:1080 \
     >> "$TS_LOG" 2>&1 < /dev/null &
   TS_PID=$!
   # tun 模式：记录网卡是否真建起来（失败时 tailscaled 会自己退出，这里只做观测）
@@ -1370,7 +1383,7 @@ health_check() {
   #   万一没覆盖到（日志被刷屏），_live_st 为空，下面的 NeedsLogin 判断不成立，
   #   行为与原来一致，不会误跳过探测。
   _live_st=$(tail -c 524288 /data/local/tmp/ts-concord.log 2>/dev/null \
-    | grep -oE 'state: [A-Za-z]+' | tail -1 | sed 's/state: //')
+    | grep -oE '\[Tailscale\]\(TAILSCALE\) state: [A-Za-z]+' | tail -1 | awk '{print $NF}')
   if concord_running 2>/dev/null && [ "$_live_st" = "NeedsLogin" ]; then
     log "HEALTH: concord tailnet not logged in yet, skip e2e (not counted as failure)"
     FC=0; FC_OK=0
