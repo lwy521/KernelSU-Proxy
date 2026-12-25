@@ -1,7 +1,7 @@
 id=ts_mcp_gateway
 name=🌐 网络代理
-version=v0.9.4-alpha.2
-versionCode=905
+version=v0.9.4-alpha.3
+versionCode=906
 author=桉桉
 description=Concord 核心（FlClash v0.9.7）单进程组网代理：tsnet 组网 + 代理 + TUN 三合一，一张 concord0 网卡同时承载组网与代理流量，无多余网卡；订阅节点与分流规则、IPv4/IPv6、无线调试、WebUI 可视管理
 updateJson=https://raw.githubusercontent.com/lwy521/KernelSU-Proxy/main/update.json

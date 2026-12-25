@@ -537,44 +537,10 @@ ESC_LIST=/data/adb/modules/ts_mcp_gateway/mihomo/adblock/escaped.list
 ESC_CONF=/data/adb/modules/ts_mcp_gateway/mihomo/adblock/escaped-confirmed.list
 ANTI_AD=/data/adb/modules/ts_mcp_gateway/mihomo/adblock/anti-ad-domains.txt
 escaped_stats() {
-  [ -f "$ANTI_AD" ] || return 0
-  [ -f "$MIHOMO_DIR/mihomo.log" ] || return 0
-  # 降频：5 分钟一次（awk 对照 10 万行库，避免每 30s 跑）
-  _now_es=$(date +%s)
-  _last_es=0
-  [ -f /data/local/tmp/ts_escaped_ts ] && _last_es=$(cat /data/local/tmp/ts_escaped_ts 2>/dev/null | tr -cd '0-9')
-  [ -z "$_last_es" ] && _last_es=0
-  if [ $((_now_es - _last_es)) -lt "$(sync_iv ESCAPED 300)" ]; then
-    return 0
-  fi
-  printf '%s\n' "$_now_es" > /data/local/tmp/ts_escaped_ts 2>/dev/null
-  _off=0
-  [ -f "$ESC_OFF_FILE" ] && _off=$(cat "$ESC_OFF_FILE" 2>/dev/null | tr -cd '0-9')
-  [ -z "$_off" ] && _off=0
-  _sz=$(wc -c < "$MIHOMO_DIR/mihomo.log" 2>/dev/null | tr -cd '0-9'); [ -z "$_sz" ] && _sz=0
-  [ "$_sz" -lt "$_off" ] && _off=0
-  [ "$_sz" -eq "$_off" ] && return 0
-  _tmp=/data/local/tmp/.esc_new.$$
-  tail -c +$((_off+1)) "$MIHOMO_DIR/mihomo.log" 2>/dev/null \
-    | grep -v "using REJECT" \
-    | sed -n 's/.* --> \([^:]*\):[0-9]* match .*/\1/p' \
-    | grep -E "^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z][A-Za-z0-9-]*$" \
-    | sort -u > "$_tmp" 2>/dev/null
-  if [ -s "$_tmp" ]; then
-    awk 'NR==FNR{db[$0]=1;next}{d=$0;while(d!=""&&length(d)>3){if(db[d]){print $0;break};i=index(d,".");if(i==0)break;d=substr(d,i+1)}}' \
-      "$ANTI_AD" "$_tmp" 2>/dev/null | sort -u > "$_tmp.hit" 2>/dev/null
-    if [ -s "$_tmp.hit" ]; then
-      mkdir -p "$(dirname "$ESC_LIST")" 2>/dev/null
-      touch "$ESC_LIST" 2>/dev/null
-      while IFS= read -r _d; do
-        [ -z "$_d" ] && continue
-        grep -qxF "$_d" "$ESC_LIST" 2>/dev/null || echo "$_d" >> "$ESC_LIST"
-      done < "$_tmp.hit"
-    fi
-    rm -f "$_tmp.hit" 2>/dev/null
-  fi
-  rm -f "$_tmp" 2>/dev/null
-  printf '%s\n' "$_sz" > "$ESC_OFF_FILE" 2>/dev/null
+  # [2026-12-25] concord 版：REJECT 域名由 proxy.sh escaped-collect 从
+  #   ts-concord.log 的 "using REJECT" 增量提取（concord 在 log-level:info 下才打）。
+  #   原来那套读 mihomo.log + ANTI_AD 库的实现，concord 模式下两个文件都不存在。
+  sh /data/adb/modules/ts_mcp_gateway/config/proxy.sh escaped-collect >/dev/null 2>&1
 }
 
 # ---- v7.5: 每小时检查内核/Tailscaled 更新状态 ----
@@ -959,36 +925,23 @@ auto_update_check() {
 # ---- v6.6: 广告拦截统计（规则数 + 累计命中 REJECT）----
 AD_STATE=/data/local/tmp/ts_adblock_stats
 adblock_stats() {
-  _ad=$MIHOMO_DIR/adblock
-  [ -d "$_ad" ] || return 0
-  _rr=0; _rb=0
-  [ -f "$_ad/reject.txt" ] && _rr=$(wc -l < "$_ad/reject.txt" 2>/dev/null | tr -cd '0-9')
-  [ -f "$_ad/BanAD.list" ] && _rb=$(grep -cvE "^[[:space:]]*(#|$)" "$_ad/BanAD.list" 2>/dev/null | tr -cd '0-9')
-  _ra=0
-  [ -f "$_ad/app-ad.list" ] && _ra=$(grep -cvE "^[[:space:]]*(#|$)" "$_ad/app-ad.list" 2>/dev/null | tr -cd '0-9')
-  _rules=$(( ${_rr:-0} - 1 + ${_rb:-0} + ${_ra:-0} ))
-  [ "$_rules" -lt 0 ] && _rules=0
-  _off=0; _prev=0
-  if [ -f "$AD_STATE" ]; then
-    _off=$(sed -n 's/^OFF=//p' "$AD_STATE" 2>/dev/null | tr -cd '0-9'); [ -z "$_off" ] && _off=0
-    _prev=$(sed -n 's/^BLOCKED=//p' "$AD_STATE" 2>/dev/null | tr -cd '0-9'); [ -z "$_prev" ] && _prev=0
-  fi
-  _sz=0; [ -f "$MIHOMO_DIR/mihomo.log" ] && _sz=$(wc -c < "$MIHOMO_DIR/mihomo.log" 2>/dev/null | tr -cd '0-9')
-  [ -z "$_sz" ] && _sz=0
-  [ "$_sz" -lt "$_off" ] && _off=0
-  _new=0
-  if [ -f "$MIHOMO_DIR/mihomo.log" ]; then
-    _new=$(tail -c +$((_off+1)) "$MIHOMO_DIR/mihomo.log" 2>/dev/null | grep -c "using REJECT")
-  fi
-  _blocked=$(( ${_prev:-0} + ${_new:-0} ))
-  _synced=0
-  [ -f /data/adb/modules/ts_mcp_gateway/mihomo/adblock/escaped-confirmed.list ] && _synced=$(grep -c . /data/adb/modules/ts_mcp_gateway/mihomo/adblock/escaped-confirmed.list 2>/dev/null | tr -cd '0-9')
-  [ -z "$_synced" ] && _synced=0
-  _esc_pending=0
-  [ -f /data/adb/modules/ts_mcp_gateway/mihomo/adblock/escaped.list ] && _esc_pending=$(grep -c . /data/adb/modules/ts_mcp_gateway/mihomo/adblock/escaped.list 2>/dev/null | tr -cd '0-9')
-  [ -z "$_esc_pending" ] && _esc_pending=0
-  _escaped=$(( ${_esc_pending:-0} + ${_synced:-0} ))
-  printf 'RULES=%s\nBLOCKED=%s\nESCAPED=%s\nSYNCED=%s\nOFF=%s\n' "$_rules" "$_blocked" "$_escaped" "$_synced" "$_sz" > "$AD_STATE.tmp.$$" 2>/dev/null \
+  # [2026-12-25] concord 版：规则数与命中数都从核心 API 读。
+  #   原来那套读 mihomo/adblock/*.list 与 mihomo.log，concord 模式下目录根本不存在，
+  #   函数第一行就 return，统计永远停在旧值（实测停在 2026-12-17）。
+  _api=http://127.0.0.1:9090
+  _esc=0; _synced=0
+  [ -f "/data/adb/modules/ts_mcp_gateway/proxy/adblock/escaped.list" ] && _esc=$(grep -c . /data/adb/modules/ts_mcp_gateway/proxy/adblock/escaped.list 2>/dev/null | tr -cd '0-9')
+  [ -f "/data/adb/modules/ts_mcp_gateway/proxy/adblock/escaped-confirmed.list" ] && _synced=$(grep -c . /data/adb/modules/ts_mcp_gateway/proxy/adblock/escaped-confirmed.list 2>/dev/null | tr -cd '0-9')
+  [ -z "$_esc" ] && _esc=0; [ -z "$_synced" ] && _synced=0
+  _escN=$((_esc+_synced))
+  _pv=$(curl -s -m 4 "$_api/providers/rules" 2>/dev/null)
+  _rules=$(printf '%s' "$_pv" | grep -o '"ruleCount":[0-9]*' | sed 's/.*://' | awk '{s+=$1}END{print s+0}')
+  _rl=$(curl -s -m 4 "$_api/rules" 2>/dev/null)
+  _blocked=$(printf '%s' "$_rl" | grep -o '"hitCount":[0-9-]*' | sed 's/.*://' | awk '{s+=$1}END{print (s>0?s:0)}')
+  [ -z "$_rules" ] && _rules=0
+  [ -z "$_blocked" ] && _blocked=0
+  printf 'RULES=%s\nBLOCKED=%s\nESCAPED=%s\nSYNCED=%s\nOFF=%s\n' \
+    "$_rules" "$_blocked" "$_escN" "$_synced" "0" > "$AD_STATE.tmp.$$" 2>/dev/null \
     && mv -f "$AD_STATE.tmp.$$" "$AD_STATE" 2>/dev/null \
     || rm -f "$AD_STATE.tmp.$$" 2>/dev/null
 }

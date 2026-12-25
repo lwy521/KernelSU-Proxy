@@ -3407,13 +3407,211 @@ function openAdblockPage(){
   openSub('广告拦截','<div class="groupttl">统计</div><div class="list">'
    +'<div class="li"><div class="g"><div>规则数量</div></div><span class="r" id="adRules">-</span></div>'
    +'<div class="li"><div class="g"><div>已拦截</div></div><span class="r" id="adBlocked">-</span></div>'
-   +'<div class="li"><div class="g"><div>逃逸数量</div><div class="d">未被规则覆盖、手动放行的请求</div></div><span class="r" id="adEscaped">-</span></div>'
-   +'<div class="li"><div class="g"><div>逃逸积累</div></div><span class="r" id="adTotal">-</span></div>'
-   +'<div class="li"><div class="g"><div>已同步入规则</div></div><span class="r" id="adSynced">-</span></div>'
+   +'<div class="li"><div class="g"><div>启用广告源</div><div class="d">concord rule-providers</div></div><span class="r" id="adSrcOn">-</span></div>'
    +'</div><div class="list">'
-   +'<div class="li" onclick="syncEscaped()"><div class="g"><div>同步入规则</div><div class="d">把积累的逃逸域名写进拦截规则</div></div><span class="arrow">›</span></div>'
+   +'<div class="li" onclick="openAdblockSources()"><div class="g"><div>广告源</div><div class="d">URL 订阅的规则集，可增删改与启停</div></div><span class="arrow">›</span></div>'
+   +'<div class="li" onclick="applyAdblockSources()"><div class="g"><div>应用广告源</div><div class="d">按当前列表重建规则并重载核心</div></div><span class="arrow">›</span></div>'
+   +'<div class="li" onclick="openEscapedList()"><div class="g"><div>逃逸审核</div><div class="d">被规则拦下又放行的域名，人工确认</div></div><span class="arrow">›</span></div>'
    +'</div>');
   if(statusInfo&&statusInfo.ad)renderAd(statusInfo.ad);
+  refreshAdSourceCount();
+}
+/* 读广告源列表（后端行格式 → JS 对象） */
+function parseAdSources(txt){
+  var out=[];
+  (txt||'').split('\n').forEach(function(ln){
+    ln=ln.replace(/\r$/,'');
+    if(!ln||ln.charAt(0)==='#')return;
+    var f=ln.split('|');
+    if(f.length<7)return;
+    out.push({id:f[0],name:f[1],url:f[2],behavior:f[3]||'domain',format:f[4]||'yaml',
+      interval:parseInt(f[5],10)||86400,enabled:f[6]==='1',note:f[7]||''});
+  });
+  return out;
+}
+function loadAdSources(){
+  return run('sh '+M+'/config/proxy.sh adblock-sources 2>/dev/null',8000)
+    .then(function(r){ return parseAdSources(r.stdout||''); })
+    .catch(function(){ return []; });
+}
+function refreshAdSourceCount(){
+  loadAdSources().then(function(list){
+    var n=0; for(var i=0;i<list.length;i++){ if(list[i].enabled)n++; }
+    var e=document.getElementById('adSrcOn');
+    if(e)e.textContent=n+' / '+list.length+' 个';
+  });
+}
+var _adSrcList=[];
+/* 广告源列表页：每行一个源 + 右侧开关，右上角 + 添加 */
+function openAdblockSources(){
+  openSub('广告源','<div id="adSrcList"><div class="empty">加载中…</div></div>',
+    {action:{text:'+',fn:function(){openAdblockSourceEdit(null)}}});
+  renderAdSources();
+}
+function renderAdSources(){
+  loadAdSources().then(function(list){
+    _adSrcList=list;
+    var box=document.getElementById('adSrcList');
+    if(!box)return;
+    if(!list.length){
+      box.innerHTML='<div class="empty">还没有广告源<br>点右上角 + 添加一个</div>';
+      return;
+    }
+    var h='<div class="list">';
+    for(var i=0;i<list.length;i++){
+      var s=list[i];
+      h+='<div class="li" onclick="openAdblockSourceEdit(\''+s.id+'\')">'
+        +'<div class="g"><div>'+esc(s.name)+'</div>'
+        +'<div class="d">'+esc(s.note||s.url)+'</div></div>'
+        +'<label class="sw" onclick="event.stopPropagation();toggleAdSource(\''+s.id+'\','+(s.enabled?0:1)+')">'
+        +'<input type="checkbox"'+(s.enabled?' checked':'')+' style="pointer-events:none"><span></span></label>'
+        +'</div>';
+    }
+    h+='</div>';
+    h+='<div class="groupttl">说明</div><div class="list">'
+      +'<div class="li"><div class="g"><div style="font-size:12px;color:var(--dim);line-height:1.6">'
+      +'只支持 domain / ipcidr 两种规则集；URL 需是 yaml（payload 列表）或 text 格式。<br>'
+      +'改完点「应用广告源」重建规则并重启核心。</div></div></div></div>';
+    box.innerHTML=h;
+  });
+}
+function toggleAdSource(id,en){
+  run('sh '+M+'/config/proxy.sh adblock-source-toggle "'+id+'" '+en,10000).then(function(r){
+    if((r.stdout||'').indexOf('__ADBLOCK_OK__')>=0){
+      toast(en?'已启用':'已停用','ok');
+      renderAdSources(); refreshAdSourceCount();
+    } else toast('操作失败','bad');
+  }).catch(function(){toast('操作失败','bad')});
+}
+/* 添加 / 编辑表单 */
+function openAdblockSourceEdit(id){
+  var s=null;
+  for(var i=0;i<_adSrcList.length;i++){ if(_adSrcList[i].id===id){s=_adSrcList[i];break} }
+  var isNew=!s;
+  var h='<div class="fld"><label>来源</label>'
+    +'<input id="asName" type="text" value="'+esc(s?s.name:'')+'" placeholder="如 Loyalsoldier 广告"></div>'
+    +'<div class="fld"><label>地址</label>'
+    +'<input id="asUrl" type="text" value="'+esc(s?s.url:'')+'" placeholder="https://.../rules.txt"></div>'
+    +'<div class="fld"><label>备注</label>'
+    +'<input id="asNote" type="text" value="'+esc(s?s.note:'')+'" placeholder="可选"></div>';
+  openSub(isNew?'添加广告源':'编辑广告源',h,{action:{text:'保存',fn:function(){saveAdSource(id)}}});
+}
+function saveAdSource(id){
+  var nEl=document.getElementById('asName'), uEl=document.getElementById('asUrl'), tEl=document.getElementById('asNote');
+  if(!nEl||!uEl)return;
+  var name=nEl.value.trim(), url=uEl.value.trim(), note=tEl?tEl.value.trim():'';
+  if(!name){ toast('来源必填','bad'); return; }
+  if(!url){ toast('地址必填','bad'); return; }
+  if(url.indexOf('://')<0){ toast('地址要以 http:// 或 https:// 开头','bad'); return; }
+  var cmd;
+  if(id){
+    cmd='sh '+M+'/config/proxy.sh adblock-source-update "'+id+'" "'+name+'" "'+url+'" domain yaml 86400 1 "'+note+'"';
+  } else {
+    cmd='sh '+M+'/config/proxy.sh adblock-source-add "'+name+'" "'+url+'" domain yaml 86400 "'+note+'"';
+  }
+  run(cmd,15000).then(function(r){
+    if((r.stdout||'').indexOf('__ADBLOCK_OK__')>=0){
+      closeSub();
+      toast('已保存，记得点「应用广告源」','ok');
+      renderAdSources(); refreshAdSourceCount();
+    } else toast('保存失败','bad');
+  }).catch(function(){toast('保存失败','bad')});
+}
+/* 按当前源列表重建规则并重启核心 */
+function applyAdblockSources(){
+  if(!confirm('按当前广告源列表重建规则并重启核心？断网约 10 秒。'))return;
+  toast('应用中…');
+  run('sh '+M+'/scripts/ts-concord-service.sh restart',120000).then(function(){
+    toast('已应用','ok');
+    setTimeout(function(){loadProxyState()},4000);
+  }).catch(function(){toast('应用失败','bad')});
+}
+/* 逃逸审核：concord 在 log-level:info 下记录 using REJECT 的域名 */
+function openEscapedList(){
+  openSub('逃逸审核','<div id="escBox"><div class="empty">加载中…</div></div>');
+  renderEscaped();
+}
+function parseEscaped(txt){
+  var sec='', out={pending:[],confirmed:[],ignored:[]};
+  (txt||'').split('\n').forEach(function(ln){
+    ln=ln.replace(/\r$/,'');
+    if(ln==='==PENDING=='){sec='pending';return}
+    if(ln==='==CONFIRMED=='){sec='confirmed';return}
+    if(ln==='==IGNORED=='){sec='ignored';return}
+    if(!ln||!sec)return;
+    if(sec==='pending'){
+      var f=ln.split('|');
+      if(f.length>=2)out.pending.push({domain:f[0],count:parseInt(f[1],10)||0,first:f[2]||''});
+    } else {
+      out[sec].push(ln);
+    }
+  });
+  return out;
+}
+function renderEscaped(){
+  run('sh '+M+'/config/proxy.sh escaped-collect >/dev/null 2>&1; sh '+M+'/config/proxy.sh escaped-list 2>/dev/null',15000)
+  .then(function(r){
+    var d=parseEscaped(r.stdout||'');
+    var box=document.getElementById('escBox');
+    if(!box)return;
+    var h='';
+    // 待审核
+    h+='<div class="groupttl">待审核 '+d.pending.length+' 条</div>';
+    if(!d.pending.length){
+      h+='<div class="list"><div class="li"><div class="g"><div style="color:var(--dim)">没有被规则拦下又放行的域名</div></div></div></div>';
+    } else {
+      h+='<div class="list">';
+      for(var i=0;i<d.pending.length;i++){
+        var e=d.pending[i];
+        h+='<div class="li"><div class="g"><div>'+esc(e.domain)+'</div>'
+          +'<div class="d">命中 '+e.count+' 次</div></div>'
+          +'<div style="display:flex;gap:6px;flex:none">'
+          +'<button class="sm" onclick="escapedAct(\''+esc(e.domain)+'\',\'confirm\')">转正</button>'
+          +'<button class="sm" onclick="escapedAct(\''+esc(e.domain)+'\',\'ignore\')">忽略</button>'
+          +'<button class="sm" onclick="escapedAct(\''+esc(e.domain)+'\',\'drop\')">删除</button>'
+          +'</div></div>';
+      }
+      h+='</div>';
+    }
+    // 已转正
+    if(d.confirmed.length){
+      h+='<div class="groupttl">已转正 '+d.confirmed.length+' 条（放行）</div><div class="list">';
+      for(var j=0;j<d.confirmed.length;j++){
+        h+='<div class="li"><div class="g"><div>'+esc(d.confirmed[j])+'</div>'
+          +'<div class="d">已加 DOMAIN-SUFFIX 放行规则</div></div>'
+          +'<button class="sm" onclick="escapedAct(\''+esc(d.confirmed[j])+'\',\'drop\')">撤回</button></div>';
+      }
+      h+='</div>';
+    }
+    // 已忽略
+    if(d.ignored.length){
+      h+='<div class="groupttl">已忽略 '+d.ignored.length+' 条</div><div class="list">';
+      for(var k=0;k<d.ignored.length;k++){
+        h+='<div class="li"><div class="g"><div>'+esc(d.ignored[k])+'</div></div>'
+          +'<button class="sm" onclick="escapedAct(\''+esc(d.ignored[k])+'\',\'drop\')">移除</button></div>';
+      }
+      h+='</div>';
+    }
+    h+='<div class="groupttl">说明</div><div class="list"><div class="li"><div class="g">'
+      +'<div style="font-size:12px;color:var(--dim);line-height:1.6">'
+      +'「转正」= 这个域名确实要访问，加一条放行规则（优先级高于广告拦截）。<br>'
+      +'「忽略」= 确认是广告，以后不再提示。<br>'
+      +'「删除」= 从待审列表移除，不影响拦截。<br>'
+      +'改完点「应用广告源」让放行规则生效。</div></div></div></div>';
+    box.innerHTML=h;
+  }).catch(function(){
+    var box=document.getElementById('escBox');
+    if(box)box.innerHTML='<div class="empty">读取失败</div>';
+  });
+}
+function escapedAct(domain,act){
+  var label={confirm:'转正',ignore:'忽略',drop:'删除'}[act]||act;
+  run('sh '+M+'/config/proxy.sh escaped-action "'+domain+'" "'+act+'"',10000).then(function(r){
+    if((r.stdout||'').indexOf('__ESC_OK__')>=0){
+      toast('已'+label,'ok');
+      renderEscaped();
+    } else toast(label+'失败','bad');
+  }).catch(function(){toast(label+'失败','bad')});
 }
 function openSubPage(){
   openSub('订阅','<div class="groupttl">当前</div><div class="list">'

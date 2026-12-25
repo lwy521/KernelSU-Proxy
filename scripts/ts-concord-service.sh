@@ -17,6 +17,146 @@ STATE=/data/local/tmp/ts_concord.status
 #   不能去 grep 3MB 的核心日志（那样每轮扫全文件，反而加重负担）。
 IFACE_F=/data/local/tmp/ts_concord_iface
 
+# ---- 广告拦截规则集（concord 的 rule-providers）----
+#   concord 只认 mrs / yaml / text 三种 rule-set 格式，且 path 必须在 HomeDir 内。
+#   这里在启动前确规则文件存在：首次安装、用户清空、或下载失败时补一份，
+#   避免核心启动时因为缺文件把整条 RULE-SET 静默丢掉（实测会静默忽略，不报错）。
+ADBLOCK_DIR=$CDH/ruleset
+adblock_sources() {
+  # 从 config/concord.yaml 的 rule-providers 段里读出所有 url + path
+  awk '
+    /^rule-providers:/{inrp=1; next}
+    inrp && /^[a-z-]+:/ && !/^rule-providers:/{inrp=0}
+    inrp && /^[[:space:]]+[A-Za-z0-9_-]+:[[:space:]]*$/{name=$1; sub(/:$/,"",name)}
+    inrp && /^[[:space:]]+url:/{u=$0; sub(/^[[:space:]]+url:[[:space:]]*/,"",u); gsub(/"/,"",u); url=u}
+    inrp && /^[[:space:]]+path:/{p=$0; sub(/^[[:space:]]+path:[[:space:]]*/,"",p); gsub(/"/,"",p); path=p}
+    inrp && /^[[:space:]]+path:/ && url!="" && path!=""{print name"|"url"|"path; url=""; path=""}
+  ' "$CFG" 2>/dev/null
+}
+ensure_adblock_rules() {
+  mkdir -p "$ADBLOCK_DIR" 2>/dev/null
+  # 先把清单落到临时文件再读：管道会让循环体跑在子 shell 里，
+  #   而且子 shell 的 stdin 是管道，curl 容易读到管道而不是 /dev/null。
+  _al=/data/local/tmp/.adblock_list.$$
+  adblock_sources > "$_al" 2>/dev/null
+  while IFS='|' read -r _n _u _p; do
+    [ -n "$_u" ] && [ -n "$_p" ] || continue
+    _f=$CDH/${_p#./}
+    [ -s "$_f" ] && continue
+    mkdir -p "${_f%/*}" 2>/dev/null
+    log "adblock: $_n 规则文件缺失，开始下载"
+    curl -s -m 180 --retry 2 --retry-delay 2 < /dev/null -o "$_f.tmp" "$_u" 2>/dev/null
+    _rc=$?
+    if [ "$_rc" -eq 0 ] && [ -s "$_f.tmp" ]; then
+      mv -f "$_f.tmp" "$_f"
+      log "adblock: $_n 就绪（$(wc -l < "$_f" 2>/dev/null | tr -cd '0-9') 行）"
+    else
+      rm -f "$_f.tmp"
+      # 不是错误：restart 时 TUN 正在拆，这一刻的 TLS 握手本来就可能失败；
+      #   核心的 rule-provider 是 type:http，启动后会自己按 interval 补下来。
+      #   所以这里只记 INFO，别让日志看起来像故障。
+      log "adblock: $_n 预下载未完成（curl exit=$_rc），核心启动后会自行补齐"
+    fi
+  done < "$_al"
+  rm -f "$_al" 2>/dev/null
+}
+
+# ---- 广告源 -> rule-providers 段生成 ----
+# [2026-12-25] 源列表在 proxy/adblock-sources.conf（UI 里增删改），
+#   这里每次启动按它重新生成 rule-providers 段，替换掉 config.yaml 里的旧段。
+#   这样 UI 里加/删/改源不用手改模板，重启即生效。
+ADBLOCK_SRC=$MOD/proxy/adblock-sources.conf
+
+gen_adblock_block() {
+  [ -f "$ADBLOCK_SRC" ] || return 1
+  printf 'rule-providers:\n'
+  while IFS='|' read -r _id _nm _u _bh _fm _iv _en _nt; do
+    case "$_id" in ''|'#'*) continue ;; esac
+    [ "${_en:-0}" = "1" ] || continue
+    [ -n "$_u" ] || continue
+    case "$_bh" in ipcidr) ;; *) _bh=domain ;; esac
+    case "$_fm" in text|mrs) ;; *) _fm=yaml ;; esac
+    case "$_iv" in ''|*[!0-9]*) _iv=86400 ;; esac
+    [ "$_iv" -lt 300 ] && _iv=300
+    printf '  %s:\n' "$_id"
+    printf '    type: http\n'
+    printf '    behavior: %s\n' "$_bh"
+    printf '    format: %s\n' "$_fm"
+    printf '    url: "%s"\n' "$_u"
+    printf '    path: ./ruleset/%s.yaml\n' "$_id"
+    printf '    interval: %s\n' "$_iv"
+  done < "$ADBLOCK_SRC"
+}
+
+gen_adblock_rules() {
+  [ -f "$ADBLOCK_SRC" ] || return 1
+  while IFS='|' read -r _id _nm _u _bh _fm _iv _en _nt; do
+    case "$_id" in ''|'#'*) continue ;; esac
+    [ "${_en:-0}" = "1" ] || continue
+    [ -n "$_u" ] || continue
+    printf '  - RULE-SET,%s,REJECT\n' "$_id"
+  done < "$ADBLOCK_SRC"
+}
+
+# 用户审核后「转正」的逃逸域名 → 放行规则（插在 RULE-SET 之前，优先级更高）
+# 用户审核后「转正」的逃逸域名 → 放行规则（插在 RULE-SET 之前，优先级更高）
+gen_escaped_allow() {
+  _cf=$MOD/proxy/adblock/escaped-confirmed.list
+  [ -f "$_cf" ] || return 1
+  while IFS= read -r _d; do
+    [ -n "$_d" ] || continue
+    printf '  - DOMAIN-SUFFIX,%s,PROXY\n' "$_d"
+  done < "$_cf"
+}
+
+apply_adblock_cfg() {
+  _blk=$CDH/.adblock-block.$$
+  _rul=$CDH/.adblock-rules.$$
+  _alw=$CDH/.adblock-allow.$$
+  gen_adblock_block > "$_blk" 2>/dev/null
+  gen_adblock_rules > "$_rul" 2>/dev/null
+  gen_escaped_allow > "$_alw" 2>/dev/null
+  if [ ! -s "$_blk" ]; then
+    rm -f "$_blk" "$_rul" "$_alw" 2>/dev/null
+    return 0
+  fi
+  _new=$CDH/.cfg.ad.$$
+  # 两处替换：rule-providers 段整体换掉；RULE-SET 行按标记区间换掉
+  if awk -v blk="$_blk" -v rul="$_rul" -v alw="$_alw" '
+    /^[[:space:]]*#[[:space:]]*>>>[[:space:]]*ADBLOCK_ALLOW/ {
+      while ((getline l < alw) > 0) print l
+      close(alw)
+      inallow = 1
+      next
+    }
+    inallow && /^[[:space:]]*#[[:space:]]*<<<[[:space:]]*ADBLOCK_ALLOW/ { inallow = 0; print; next }
+    inallow { next }
+    /^rule-providers:[[:space:]]*$/ {
+      while ((getline l < blk) > 0) print l
+      close(blk)
+      skipping = 1
+      next
+    }
+    skipping && /^[A-Za-z][A-Za-z0-9_-]*:/ { skipping = 0 }
+    /^[[:space:]]*#[[:space:]]*>>>[[:space:]]*ADBLOCK_RULES/ {
+      while ((getline l < rul) > 0) print l
+      close(rul)
+      inrules = 1
+      next
+    }
+    inrules && /^[[:space:]]*#[[:space:]]*<<<[[:space:]]*ADBLOCK_RULES/ { inrules = 0; print; next }
+    inrules { next }
+    !skipping { print }
+  ' "$CDH/config.yaml" > "$_new" 2>/dev/null && [ -s "$_new" ]; then
+    mv -f "$_new" "$CDH/config.yaml"
+    log "adblock: rule-providers 与 RULE-SET 已按源列表重新生成"
+  else
+    rm -f "$_new" 2>/dev/null
+    log "WARN: adblock 配置生成失败，保留原配置"
+  fi
+  rm -f "$_blk" "$_rul" "$_alw" 2>/dev/null
+}
+
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
 # ---- 出站网卡自动检测（v1，2026-12-15）----
@@ -137,6 +277,26 @@ concord_pids() {
 }
 
 start() {
+  # [FIX 2026-12-25] 启动互斥：服务层 watchdog 与手动 restart 可能并发，
+  #   两个 start 都看到「没有进程」就会各起一个核心（实测出现过 pids=31171,31257，
+  #   两个进程抢同一张 concord0 与同一端口）。锁超过 90s 视为残留，清掉重试。
+  _slk=/data/local/tmp/.ts_concord_starting
+  if [ -d "$_slk" ]; then
+    _st=$(stat -c %Y "$_slk" 2>/dev/null | tr -cd '0-9')
+    _nw=$(date +%s)
+    if [ -n "$_st" ] && [ $((_nw - _st)) -gt 90 ]; then rm -rf "$_slk" 2>/dev/null; fi
+  fi
+  if ! mkdir "$_slk" 2>/dev/null; then
+    log "start skipped: 另一个启动正在进行"
+    return 0
+  fi
+  _start_impl
+  _src=$?
+  rmdir "$_slk" 2>/dev/null || rm -rf "$_slk" 2>/dev/null
+  return $_src
+}
+
+_start_impl() {
   if [ -n "$(concord_pids)" ]; then
     log "already running: $(concord_pids | tr '\n' ' ')"
     return 0
@@ -148,6 +308,13 @@ start() {
   # 每次启动先重新检测出站网卡，避免沿用上次网络环境写死的接口
   sync_iface_cfg
   cp -f "$CFG" "$CDH/config.yaml" 2>/dev/null || { log "ERROR: config copy failed"; return 1; }
+
+  # 按 UI 里维护的源列表重新生成 rule-providers 段（覆盖模板里的静态段）
+  apply_adblock_cfg
+
+  # 规则集文件必须在核心启动前就位：concord 对缺失的 rule-provider 是静默跳过，
+  #   不报错也不进 /rules，排查时很容易误判成「规则写了但没生效」。
+  ensure_adblock_rules
 
   # 把界面里维护的自定义规则(custom.list)注入 concord 配置，插在 MATCH 之前，
   # 否则用户在网页上加的规则对 concord 不生效。

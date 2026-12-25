@@ -12,7 +12,7 @@ mode: rule
 # [2026-12-15] info 会给每条连接写一行日志（实测约 2.5MB/小时），
 #   改成 warning 只留告警，省掉大量磁盘 IO 和字符串格式化开销。
 #   排查问题时可临时调回 info。
-log-level: warning
+log-level: info
 ipv6: true
 external-controller: 127.0.0.1:9090
 secret: ""
@@ -50,6 +50,19 @@ dns:
     - https://doh.pub/dns-query
   proxy-server-nameserver:
     - https://dns.alidns.com/dns-query
+
+sniffer:
+  enable: true
+  force-dns-mapping: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports: [80, 8080]
+      override-destination: true
+    TLS:
+      ports: [443]
+    QUIC:
+      ports: [443]
 
 tun:
   enable: true
@@ -92,6 +105,18 @@ proxy-providers:
       url: http://cp.cloudflare.com/generate_204
       interval: 300
 
+rule-providers:
+  # 广告拦截规则集（Loyalsoldier/clash-rules 的 reject.txt，约 21.8 万条 domain）
+  #   type: http 让核心自己按 interval 拉取更新；path 落在 HomeDir 内（concord 限制）
+  #   format: yaml 与源文件格式一致（payload: 列表）
+  adblock:
+    type: http
+    behavior: domain
+    format: yaml
+    url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/reject.txt"
+    path: ./ruleset/reject.yaml
+    interval: 86400
+
 proxy-groups:
   # exclude-filter 必须排除订阅里的信息伪节点（剩余流量/到期时间等），
   # 否则 url-test 会把它们当节点选中，流量就废了。
@@ -121,4 +146,9 @@ rules:
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
   - GEOSITE,cn,DIRECT
   - GEOIP,CN,DIRECT
+  # >>> ADBLOCK_ALLOW（逃逸审核里「转正」的域名，放行；由 ts-concord-service.sh 生成）
+  # <<< ADBLOCK_ALLOW
+  # >>> ADBLOCK_RULES（由 ts-concord-service.sh 按 proxy/adblock-sources.conf 生成）
+  - RULE-SET,lovalsoldier-ad,REJECT
+  # <<< ADBLOCK_RULES
   - MATCH,PROXY

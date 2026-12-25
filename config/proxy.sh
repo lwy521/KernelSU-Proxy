@@ -1573,6 +1573,183 @@ cmd_set_interval() {
   echo "__INTERVAL_OK__"
 }
 
+# ---- 广告源管理（concord rule-providers）----
+# [2026-12-25] concord 的 rule-providers 只认 domain/ipcidr 两种 behavior，
+#   format 支持 yaml/text/mrs。源列表用行格式存（id|名称|URL|behavior|format|
+#   interval|启用|备注），前端做增删改，ts-concord-service.sh 启动时读它
+#   生成 rule-providers 段 —— 这样 UI 里加的源不用改模板。
+# ---- 逃逸审核（concord 的 REJECT 记录）----
+# [2026-12-25] concord 在 log-level: info 下会打
+#   [INFO] [TCP] <src> --> <域名>:<port> match RuleSet(x) using REJECT
+#   从这里增量提取域名，去重计数，供 UI 人工审核（转正 / 忽略 / 删除）。
+#   三个列表：
+#     escaped.list            待审核（域名|次数|首次时间）
+#     escaped-confirmed.list  已转正（会生成 DOMAIN-SUFFIX,...,PROXY 放行规则）
+#     escaped-ignored.list    已忽略（不再提示）
+ADBLOCK_DIR=$PD/adblock
+ESC_PENDING=$ADBLOCK_DIR/escaped.list
+ESC_CONFIRMED=$ADBLOCK_DIR/escaped-confirmed.list
+ESC_IGNORED=$ADBLOCK_DIR/escaped-ignored.list
+ESC_OFF=/data/local/tmp/ts_escaped_off
+
+cmd_escaped_collect() {
+  _log=/data/local/tmp/ts-concord.log
+  mkdir -p "$ADBLOCK_DIR" 2>/dev/null
+  [ -f "$_log" ] || { echo "__ESC_OK__"; return 0; }
+  _sz=$(wc -c < "$_log" 2>/dev/null | tr -cd '0-9'); [ -z "$_sz" ] && _sz=0
+  _off=$(cat "$ESC_OFF" 2>/dev/null | tr -cd '0-9'); [ -z "$_off" ] && _off=0
+  [ "$_sz" -lt "$_off" ] && _off=0
+  if [ "$_sz" -gt "$_off" ]; then
+    tail -c +$((_off+1)) "$_log" 2>/dev/null \
+      | grep 'using REJECT' \
+      | sed -n 's/.*--> \([^:]*\):[0-9]*.*/\1/p' \
+      | sort -u > /data/local/tmp/.esc.$$ 2>/dev/null
+    if [ -s /data/local/tmp/.esc.$$ ]; then
+      _now=$(date +%s)
+      while IFS= read -r _d; do
+        [ -n "$_d" ] || continue
+        # 已确认 / 已忽略的不再进待审
+        grep -qxF "$_d" "$ESC_CONFIRMED" 2>/dev/null && continue
+        grep -qxF "$_d" "$ESC_IGNORED" 2>/dev/null && continue
+        _old=$(sed -n "s/^${_d}|\([0-9]*\)|.*/\1/p" "$ESC_PENDING" 2>/dev/null | head -1)
+        if [ -n "$_old" ]; then
+          _n=$((_old+1))
+          awk -F'|' -v OFS='|' -v d="$_d" -v n="$_n" '$1==d{$2=n} {print}' \
+            "$ESC_PENDING" > /data/local/tmp/.esc2.$$ 2>/dev/null \
+            && mv -f /data/local/tmp/.esc2.$$ "$ESC_PENDING" 2>/dev/null
+        else
+          printf '%s|1|%s\n' "$_d" "$_now" >> "$ESC_PENDING" 2>/dev/null
+        fi
+      done < /data/local/tmp/.esc.$$
+    fi
+    rm -f /data/local/tmp/.esc.$$ /data/local/tmp/.esc2.$$ 2>/dev/null
+  fi
+  printf '%s\n' "$_sz" > "$ESC_OFF" 2>/dev/null
+  echo "__ESC_OK__"
+}
+
+cmd_escaped_list() {
+  echo "==PENDING=="
+  [ -f "$ESC_PENDING" ] && cat "$ESC_PENDING"
+  echo "==CONFIRMED=="
+  [ -f "$ESC_CONFIRMED" ] && cat "$ESC_CONFIRMED"
+  echo "==IGNORED=="
+  [ -f "$ESC_IGNORED" ] && cat "$ESC_IGNORED"
+}
+
+# 审核动作：confirm（转正，加放行规则）/ ignore（忽略）/ drop（删除）
+cmd_escaped_action() {
+  _d=${2:-}; _act=${3:-}
+  [ -n "$_d" ] || { echo "__ESC_BAD__"; return 1; }
+  mkdir -p "$ADBLOCK_DIR" 2>/dev/null
+  # 用 grep -v 重写列表：sed 的 \|^pat|d 里 $d 会被 shell 当变量展开，踩过
+  _t1=/data/local/tmp/.esc_a.$$; _t2=/data/local/tmp/.esc_b.$$
+  case "$_act" in
+    confirm)
+      grep -qxF "$_d" "$ESC_CONFIRMED" 2>/dev/null || printf '%s\n' "$_d" >> "$ESC_CONFIRMED"
+      grep -v "^${_d}|" "$ESC_PENDING" > "$_t1" 2>/dev/null && mv -f "$_t1" "$ESC_PENDING"
+      grep -v "^${_d}$" "$ESC_IGNORED" > "$_t2" 2>/dev/null && mv -f "$_t2" "$ESC_IGNORED"
+      ;;
+    ignore)
+      grep -qxF "$_d" "$ESC_IGNORED" 2>/dev/null || printf '%s\n' "$_d" >> "$ESC_IGNORED"
+      grep -v "^${_d}|" "$ESC_PENDING" > "$_t1" 2>/dev/null && mv -f "$_t1" "$ESC_PENDING"
+      ;;
+    drop)
+      grep -v "^${_d}|" "$ESC_PENDING" > "$_t1" 2>/dev/null && mv -f "$_t1" "$ESC_PENDING"
+      ;;
+    *)
+      echo "__ESC_BAD__"; return 1 ;;
+  esac
+  rm -f "$_t1" "$_t2" 2>/dev/null
+  log "escaped: $_d -> $_act"
+  echo "__ESC_OK__"
+}
+
+ADBLOCK_FILE=$PD/adblock-sources.conf
+
+cmd_adblock_sources() {
+  [ -f "$ADBLOCK_FILE" ] || { echo "__ADBLOCK_EMPTY__"; return 0; }
+  grep -v '^[[:space:]]*#' "$ADBLOCK_FILE" 2>/dev/null | grep -v '^[[:space:]]*$'
+}
+
+# 名称转 id：小写 + 非字母数字转横线 + 去首尾横线
+# 名称转 id：小写 → 非 [a-z0-9] 转横线 → 合并连续横线 → 去首尾横线。
+#   中文等多字节字符每个字节都会变成一个横线，不合并会得到 anti-ad------- 这种 id。
+_adblock_id() {
+  printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9' '-' | tr -s '-' | sed 's/^-\+//; s/-\+$//'
+}
+
+cmd_adblock_source_add() {
+  _n=${2:-}; _u=${3:-}
+  _b=${4:-domain}; _f=${5:-yaml}; _i=${6:-86400}; _note=${7:-}
+  [ -n "$_n" ] && [ -n "$_u" ] || { echo "__ADBLOCK_BAD__"; return 1; }
+  case "$_b" in ipcidr) ;; *) _b=domain ;; esac
+  case "$_f" in text|mrs) ;; *) _f=yaml ;; esac
+  case "$_i" in ''|*[!0-9]*) _i=86400 ;; esac
+  [ "$_i" -lt 300 ] && _i=300
+  _id=$(_adblock_id "$_n")
+  [ -n "$_id" ] || _id="src$(date +%s)"
+  grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null && _id="${_id}-$(date +%s)"
+  mkdir -p "$PD" 2>/dev/null
+  printf '%s|%s|%s|%s|%s|%s|1|%s\n' "$_id" "$_n" "$_u" "$_b" "$_f" "$_i" "$_note" >> "$ADBLOCK_FILE" 2>/dev/null \
+    || { echo "__ADBLOCK_BAD__"; return 1; }
+  log "adblock source added: $_id"
+  echo "__ADBLOCK_OK__"
+}
+
+cmd_adblock_source_update() {
+  _id=${2:-}
+  [ -n "$_id" ] || { echo "__ADBLOCK_BAD__"; return 1; }
+  _n=${3:-}; _u=${4:-}
+  _b=${5:-domain}; _f=${6:-yaml}; _i=${7:-86400}; _en=${8:-1}; _note=${9:-}
+  [ -f "$ADBLOCK_FILE" ] && grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null \
+    || { echo "__ADBLOCK_NOTFOUND__"; return 1; }
+  case "$_b" in ipcidr) ;; *) _b=domain ;; esac
+  case "$_f" in text|mrs) ;; *) _f=yaml ;; esac
+  case "$_en" in 0|1) ;; *) _en=1 ;; esac
+  case "$_i" in ''|*[!0-9]*) _i=86400 ;; esac
+  _tmp=$ADBLOCK_FILE.tmp.$$
+  awk -F'|' -v OFS='|' -v id="$_id" -v n="$_n" -v u="$_u" -v b="$_b" \
+      -v f="$_f" -v i="$_i" -v en="$_en" -v nt="$_note" '
+    $1==id { $2=n; $3=u; $4=b; $5=f; $6=i; $7=en; $8=nt }
+    { print }
+  ' "$ADBLOCK_FILE" > "$_tmp" 2>/dev/null \
+    && mv -f "$_tmp" "$ADBLOCK_FILE" 2>/dev/null \
+    || { rm -f "$_tmp"; echo "__ADBLOCK_BAD__"; return 1; }
+  log "adblock source updated: $_id"
+  echo "__ADBLOCK_OK__"
+}
+
+cmd_adblock_source_delete() {
+  _id=${2:-}
+  [ -f "$ADBLOCK_FILE" ] && grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null \
+    || { echo "__ADBLOCK_NOTFOUND__"; return 1; }
+  _tmp=$ADBLOCK_FILE.tmp.$$
+  if grep -v "^${_id}|" "$ADBLOCK_FILE" > "$_tmp" 2>/dev/null; then
+    mv -f "$_tmp" "$ADBLOCK_FILE"
+    log "adblock source deleted: $_id"
+    echo "__ADBLOCK_OK__"
+  else
+    rm -f "$_tmp"
+    echo "__ADBLOCK_BAD__"
+    return 1
+  fi
+}
+
+cmd_adblock_source_toggle() {
+  _id=${2:-}; _en=${3:-}
+  case "$_en" in 0|1) ;; *) _en=1 ;; esac
+  [ -f "$ADBLOCK_FILE" ] && grep -q "^${_id}|" "$ADBLOCK_FILE" 2>/dev/null \
+    || { echo "__ADBLOCK_NOTFOUND__"; return 1; }
+  _tmp=$ADBLOCK_FILE.tmp.$$
+  awk -F'|' -v OFS='|' -v id="$_id" -v en="$_en" '$1==id{$7=en} {print}' \
+    "$ADBLOCK_FILE" > "$_tmp" 2>/dev/null \
+    && mv -f "$_tmp" "$ADBLOCK_FILE" \
+    || { rm -f "$_tmp"; echo "__ADBLOCK_BAD__"; return 1; }
+  log "adblock source toggled: $_id -> $_en"
+  echo "__ADBLOCK_OK__"
+}
+
 EXCLUDE_FILE=$PD/exclude-packages.conf
 # [2026-12-18] 排除应用的实现方式：
 #   concord standalone 核心不支持 tun.exclude-package / exclude-uid-range
@@ -1877,6 +2054,14 @@ case "$CMD" in
   geox) cmd_geox ;;
   geox-bg) cmd_geox_bg ;;
   escaped-sync) cmd_escaped_sync ;;
+  adblock-sources) cmd_adblock_sources ;;
+  adblock-source-add) cmd_adblock_source_add "$@" ;;
+  adblock-source-update) cmd_adblock_source_update "$@" ;;
+  adblock-source-delete) cmd_adblock_source_delete "$@" ;;
+  adblock-source-toggle) cmd_adblock_source_toggle "$@" ;;
+  escaped-collect) cmd_escaped_collect ;;
+  escaped-list) cmd_escaped_list ;;
+  escaped-action) cmd_escaped_action "$@" ;;
   logstat) cmd_logstat ;;
   logquery) cmd_logquery "$@" ;;
   autoupdate) cmd_autoupdate "$@" ;;
