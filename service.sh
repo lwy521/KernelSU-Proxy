@@ -25,6 +25,21 @@
 #  M. watchdog 改常驻循环 + 2 次失败阈值 + 恢复检测
 MODDIR=${0%/*}
 [ "$MODDIR" = "$0" ] && MODDIR=.          # 无斜杠相对路径调用时的兜底
+
+# [FIX 2026-12-25] 执行权限兜底。
+#   adb push、zip 解压、部分文件管理器都不会保留 +x 位，实测 alpha.4 通过
+#   KernelSU 更新后 FlClashCore 变成 -rw-r--r--，核心起不来，日志只报
+#   "FlClashCore missing"（其实是不可执行，不是不存在），排查方向很容易被带偏。
+#   这里每次启动补一遍，成本可忽略，也顺带兜住别的安装途径。
+chmod 755 "$MODDIR/concord/FlClashCore" \
+          "$MODDIR/concord/lib/ld-linux-aarch64.so.1" \
+          "$MODDIR/native/bin/node" 2>/dev/null
+chmod 755 "$MODDIR/service.sh" "$MODDIR/action.sh" 2>/dev/null
+for _xf in "$MODDIR"/scripts/*.sh "$MODDIR"/config/*.sh; do
+  [ -f "$_xf" ] && chmod 755 "$_xf" 2>/dev/null
+done
+unset _xf
+
 LOG=/data/local/tmp/ts-mcp-module.log
 SERVICE_LOG=/data/local/tmp/ts-mcp-service.log
 STATUS_FILE=/data/local/tmp/ts_mcp_service.status
