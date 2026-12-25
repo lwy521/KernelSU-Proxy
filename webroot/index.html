@@ -1061,6 +1061,9 @@ function openTunEdit(){
     +'<div class="g"><div>Concord 网卡 · concord0</div>'
     +'<div class="d">组网与代理共用这一张，system 栈</div></div>'
     +'<span class="r">'+(['离线','异常','运行中'][tu]||'未知')+'</span></div>'
+    +'<div class="li"><div class="g"><div>虚拟网卡</div>'
+    +'<div class="d">关掉后只剩 SOCKS5 端口代理，不改系统路由</div></div>'
+    +'<label class="sw"><input type="checkbox" id="tunSw" onchange="setTunEnable(this.checked)"><span></span></label></div>'
     +'</div>'
     +'<div class="groupttl">订阅</div><div class="list">'
     +'<div class="li" onclick="openSubPage()">'
@@ -1069,6 +1072,9 @@ function openTunEdit(){
     +'</div>'
     +'</div>'
     +'<div class="groupttl">代理</div><div class="list">'
+    +'<div class="li"><div class="g"><div>局域网</div>'
+    +'<div class="d">允许局域网设备把本机当代理用</div></div>'
+    +'<label class="sw"><input type="checkbox" id="lanSw" onchange="setLan(this.checked)"><span></span></label></div>'
     +'<div class="li" onclick="openGlobalEdit()">'
     +'<div class="g"><div>代理端口</div><div class="d" id="tunPortSummary">本地监听端口</div></div>'
     +'<span class="arrow">›</span></div>'
@@ -1085,6 +1091,7 @@ function openTunEdit(){
     +'<span class="arrow">›</span></div>'
     +'</div>';
   openSub('代理设置',h);
+  _loadLanTun();
   // [FIX 2026-12-19] 这一页三个摘要里，「节点订阅」从来没有填充逻辑（subSummaryIn
   //   只有订阅子页的 renderSubPage 在写），所以永远停在模板里的「读取中…」。
   //   其余两项靠异步 run 回填，一旦回调没回来也会一直停在读取中。
@@ -3613,6 +3620,40 @@ function escapedAct(domain,act){
     } else toast(label+'失败','bad');
   }).catch(function(){toast(label+'失败','bad')});
 }
+/* 局域网 / 虚拟网卡开关：改 config/concord.yaml 后重启核心生效 */
+function _loadLanTun(){
+  // 分两次读：ksu.exec 对 "a; echo x; b" 这种多命令拼接支持不可靠，
+  //   实测返回空，开关会一直停在关闭态。
+  run('sh '+M+'/config/proxy.sh lan-get',6000).then(function(r){
+    var e=document.getElementById('lanSw');
+    if(e)e.checked=((r.stdout||'').trim()==='1');
+  }).catch(function(){});
+  run('sh '+M+'/config/proxy.sh tun-enable-get',6000).then(function(r){
+    var e=document.getElementById('tunSw');
+    if(e)e.checked=((r.stdout||'').trim()!=='0');
+  }).catch(function(){});
+}
+function setLan(on){
+  run('sh '+M+'/config/proxy.sh lan-set '+(on?1:0),8000).then(function(r){
+    if((r.stdout||'').indexOf('__LAN_OK__')>=0){
+      toast('已'+(on?'开启':'关闭')+'局域网，正在重启核心…');
+      _restartCore();
+    } else { toast('设置失败','bad'); _loadLanTun(); }
+  }).catch(function(){ toast('设置失败','bad'); _loadLanTun(); });
+}
+function setTunEnable(on){
+  run('sh '+M+'/config/proxy.sh tun-enable-set '+(on?1:0),8000).then(function(r){
+    if((r.stdout||'').indexOf('__TUNEN_OK__')>=0){
+      toast('已'+(on?'开启':'关闭')+'虚拟网卡，正在重启核心…');
+      _restartCore();
+    } else { toast('设置失败','bad'); _loadLanTun(); }
+  }).catch(function(){ toast('设置失败','bad'); _loadLanTun(); });
+}
+function _restartCore(){
+  run('sh '+M+'/scripts/ts-concord-service.sh restart',120000).then(function(){
+    setTimeout(function(){ try{loadProxyState()}catch(e){} },4000);
+  }).catch(function(){});
+}
 function openSubPage(){
   openSub('订阅','<div class="groupttl">当前</div><div class="list">'
    +'<div class="li"><div class="g"><div>订阅地址</div></div><span class="r" id="subUrlShow" style="font-size:11px;max-width:58%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">-</span></div>'
@@ -3897,15 +3938,15 @@ function _dnsHtml(d){
   h+=_selLine('DNS 模式','fake-ip 与 TUN 配合工作','dnsMode',[['fake-ip','fake-ip'],['redir-host','redir-host']],d.MODE||'fake-ip');
   h+='</div>';
   h+='<div class="groupttl">Fake-IP</div><div class="list">';
-  h+=_linkLine('Fake-IP 过滤','这些域名不走 fake-ip',_cnt(d.FILTER)+' 项','openDnsList("FILTER")');
+  h+=_linkLine('Fake-IP 过滤','这些域名不走 fake-ip',_cnt(d.FILTER)+' 项',"openDnsList('FILTER')");
   h+=_selLine('过滤模式','','dnsFMode',[['blacklist','blacklist'],['whitelist','whitelist']],d.FILTERMODE||'blacklist');
   h+=_inpLine('IPv4 段','与 TUN 网段冲突会断网','dnsFake4',d.FAKE4||'198.19.0.1/16','198.19.0.1/16');
   h+=_inpLine('IPv6 段','必须落在 TUN 网段内','dnsFake6',d.FAKE6||'fdfe:dcba:9876::/64','fdfe:dcba:9876::/64');
   h+='</div>';
   h+='<div class="groupttl">Nameserver</div><div class="list">';
-  h+=_linkLine('上游 Nameserver','解析正常域名',_cnt(d.NS)+' 项','openDnsList("NS")');
-  h+=_linkLine('代理专用 Nameserver','解析节点自身域名',_cnt(d.PNS)+' 项','openDnsList("PNS")');
-  h+=_linkLine('默认 Nameserver','引导解析 DoH 地址',_cnt(d.DNS)+' 项','openDnsList("DNS")');
+  h+=_linkLine('上游 Nameserver','解析正常域名',_cnt(d.NS)+' 项',"openDnsList('NS')");
+  h+=_linkLine('代理专用 Nameserver','解析节点自身域名',_cnt(d.PNS)+' 项',"openDnsList('PNS')");
+  h+=_linkLine('默认 Nameserver','引导解析 DoH 地址',_cnt(d.DNS)+' 项',"openDnsList('DNS')");
   h+='</div>';
   h+='<div style="font-size:12px;color:var(--dim);line-height:1.7;padding:2px 4px 8px">'
     +'改完点右上「保存」生效，核心会重启（断网约 3 秒）。</div>';

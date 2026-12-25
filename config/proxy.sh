@@ -1665,6 +1665,64 @@ cmd_escaped_action() {
   echo "__ESC_OK__"
 }
 
+# ---- 局域网（allow-lan）与虚拟网卡（tun.enable）----
+# [2026-12-25] concord 模式下这两项直接写在 config/concord.yaml 里：
+#   allow-lan: true        允许局域网设备把本机当代理（配合 bind-address: "*"）
+#   tun: { enable: true }  虚拟网卡开关（关掉只剩 SOCKS5 端口代理，不改路由）
+#   mihomo 时代的 cmd_set_tun 在 concord 下第一行就 return，改不了任何东西。
+_concord_cfg() { printf "%s\n" "$M/config/concord.yaml"; }
+
+cmd_lan_get() {
+  _f=$(_concord_cfg)
+  if grep -q '^[[:space:]]*allow-lan:[[:space:]]*true' "$_f" 2>/dev/null; then echo 1; else echo 0; fi
+}
+
+cmd_lan_set() {
+  _en=${2:-1}
+  case "$_en" in 0|1) ;; *) _en=1 ;; esac
+  _f=$(_concord_cfg)
+  [ -f "$_f" ] || { echo "__LAN_BAD__"; return 1; }
+  _v=false; [ "$_en" = 1 ] && _v=true
+  if grep -q '^allow-lan:' "$_f" 2>/dev/null; then
+    sed -i "s|^allow-lan:.*|allow-lan: $_v|" "$_f"
+  else
+    sed -i "1i allow-lan: $_v" "$_f"
+  fi
+  log "allow-lan -> $_v"
+  echo "__LAN_OK__"
+}
+
+cmd_tun_enable_get() {
+  _f=$(_concord_cfg)
+  _v=$(awk '/^tun:/{f=1;next} f&&/^[A-Za-z][A-Za-z0-9_-]*:/{f=0} f&&/^[[:space:]]+enable:/{print ($2=="true"?1:0); exit}' "$_f" 2>/dev/null)
+  [ -z "$_v" ] && _v=1
+  printf '%s\n' "$_v"
+}
+
+cmd_tun_enable_set() {
+  _en=${2:-1}
+  case "$_en" in 0|1) ;; *) _en=1 ;; esac
+  _f=$(_concord_cfg)
+  [ -f "$_f" ] || { echo "__TUNEN_BAD__"; return 1; }
+  _v=false; [ "$_en" = 1 ] && _v=true
+  _tmp=$_f.tmp.$$
+  # 只改 tun: 段里的那个 enable，别把 dns.enable / sniffer.enable 一起改了
+  if awk -v v="$_v" '
+    /^tun:[[:space:]]*$/ { intun=1; print; next }
+    intun && /^[A-Za-z][A-Za-z0-9_-]*:/ { intun=0 }
+    intun && /^[[:space:]]+enable:/ { print "  enable: " v; next }
+    { print }
+  ' "$_f" > "$_tmp" 2>/dev/null && [ -s "$_tmp" ]; then
+    mv -f "$_tmp" "$_f"
+    log "tun.enable -> $_v"
+    echo "__TUNEN_OK__"
+  else
+    rm -f "$_tmp" 2>/dev/null
+    echo "__TUNEN_BAD__"
+    return 1
+  fi
+}
+
 ADBLOCK_FILE=$PD/adblock-sources.conf
 
 cmd_adblock_sources() {
@@ -2062,6 +2120,10 @@ case "$CMD" in
   escaped-collect) cmd_escaped_collect ;;
   escaped-list) cmd_escaped_list ;;
   escaped-action) cmd_escaped_action "$@" ;;
+  lan-get) cmd_lan_get ;;
+  lan-set) cmd_lan_set "$@" ;;
+  tun-enable-get) cmd_tun_enable_get ;;
+  tun-enable-set) cmd_tun_enable_set "$@" ;;
   logstat) cmd_logstat ;;
   logquery) cmd_logquery "$@" ;;
   autoupdate) cmd_autoupdate "$@" ;;
