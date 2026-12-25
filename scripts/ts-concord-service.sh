@@ -365,20 +365,36 @@ _start_impl() {
   echo $! > "$PIDFILE"
 
   # 等 TUN 接口出现（最多 20s）
-  _i=0
-  while [ $_i -lt 20 ]; do
-    if ip -o link show concord0 >/dev/null 2>&1; then
-      log "tun up after ${_i}s"
-      break
+  # [FIX 2026-12-25] tun.enable=false 时不该等网卡。
+  #   这是界面上的「虚拟网卡」开关：关掉之后核心只提供 7890 端口代理，
+  #   根本不创建 concord0。原来无论开关都等 20 秒，失败就 return 1 ——
+  #   表现是：进程明明活着、代理端口也通，但服务日志每轮报
+  #   "concord start failed"，状态文件停在 STOPPED，界面上看着像没启动。
+  _tun_en=$(awk '
+    /^tun:[[:space:]]*$/ { intun = 1; next }
+    intun && /^[A-Za-z][A-Za-z0-9_-]*:/ { intun = 0 }
+    intun && /^[[:space:]]+enable:/ { print ($2 == "true" ? "1" : "0"); exit }
+  ' "$CDH/config.yaml" 2>/dev/null)
+  [ -z "$_tun_en" ] && _tun_en=1
+  if [ "$_tun_en" = "1" ]; then
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+      if ip -o link show concord0 >/dev/null 2>&1; then
+        log "tun up after ${_i}s"
+        break
+      fi
+      sleep 1; _i=$((_i + 1))
+    done
+    if ! ip -o link show concord0 >/dev/null 2>&1; then
+      log "ERROR: tun did not come up in 20s (tun.enable=true)"
+      echo "FAILED" > "$STATE"
+      return 1
     fi
-    sleep 1; _i=$((_i + 1))
-  done
-  if ! ip -o link show concord0 >/dev/null 2>&1; then
-    log "ERROR: tun did not come up in 20s"
-    return 1
+    sh "$ROUTE" up
+    log "routes applied"
+  else
+    log "tun disabled in config, skip device wait"
   fi
-  sh "$ROUTE" up
-  log "routes applied"
   echo "RUNNING" > "$STATE"
   return 0
 }

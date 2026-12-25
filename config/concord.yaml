@@ -76,13 +76,12 @@ sniffer:
   enable: true
   force-dns-mapping: true
   parse-pure-ip: true
-  # [2026-12-25] Tailscale 控制平面不能被嗅探改写。
-  #   tsnet 的登录流程依赖对 login.tailscale.com 的原始 TLS 连接，
-  #   被 sniffer 改写目的地址后登录回调收不到，表现为「授权成功但 state 只有
-  #   machinekey、状态停在 NeedsLogin」。实测跳过这两个域名后登录恢复正常。
-  skip-domains:
-    - '+.tailscale.com'
-    - '+.tailscale.io'
+  # [2026-12-25] 这里原来写着 skip-domains: '+.tailscale.com' / '+.tailscale.io'，
+  #   但 concord 的核心不支持这个键 —— 启动时会打印
+  #     [WARNING] sniffer.skip-domains: unknown key
+  #   然后直接忽略。保护 Tailscale 控制平面靠的是 rules 里的三条 DIRECT：
+  #     DOMAIN-SUFFIX,tailscale.com / tailscale.io / DOMAIN-KEYWORD,tailscale
+  #   它们排在 MATCH 之前，tsnet 的登录轮询与 DERP 不会被送进代理。
   sniff:
     HTTP:
       ports: [80, 8080]
@@ -93,7 +92,7 @@ sniffer:
       ports: [443]
 
 tun:
-  enable: false
+  enable: true
   # [2026-12-15] concord 的 TUN 只实现 system 一种（crates/tun），
   #   gvisor/mixed/mips 是 mihomo 的概念，写在这里不会生效。
   stack: system
