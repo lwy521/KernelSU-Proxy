@@ -19,8 +19,8 @@ MAX_ROUNDS=${WD_MAX_ROUNDS:-0}
 STALE_SEC=$((INTERVAL * 3))
 [ "$STALE_SEC" -lt 900 ] && STALE_SEC=900
 # 端到端探测目标可配置（对端关机/换 IP 时无需改脚本）
-# [FIX 2026-12-15] 旧值（早前的探测地址）已不在 tailnet，会每轮探测超时并误报 PEER_DOWN。
-PROBE_HOST=${TS_PROBE_HOST:-100.64.0.1}   # 改成你自己的 tailnet 节点地址
+# [FIX 2026-12-15] 旧值 100.126.173.70 已不在 tailnet，会每轮探测超时并误报 PEER_DOWN。
+PROBE_HOST=${TS_PROBE_HOST:-100.110.118.123}
 PROBE_PORT=${TS_PROBE_PORT:-3000}
 # PEER_DOWN 报警冷却（秒）：对端反复抖动时不再逐条刷屏
 PEER_MUTE_SEC=${WD_PEER_MUTE:-900}
@@ -106,8 +106,6 @@ port_ok() {
 #   100.64/10 由核心 TUN 直接接管，curl 直连即可。
 probe3() {
   command -v curl >/dev/null 2>&1 || return 0
-  # 对端地址仍是默认占位（未配置）时不探测，否则每轮超时(rc=28)都会误报 PEER_DOWN。
-  [ "$PROBE_HOST" = "100.64.0.1" ] && return 0
   _r=$(timeout 14 curl -s -o /dev/null \
         -w '%{http_code} %{exitcode}' --max-time 12 \
         "http://$PROBE_HOST:$PROBE_PORT/" 2>/dev/null)

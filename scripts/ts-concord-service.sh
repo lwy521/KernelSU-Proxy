@@ -29,8 +29,8 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 # [历史] v1 只看 `ip -o link | grep 'state UP'`，这个判据在移动数据口上完全失效。
 #   实测（WiFi 关闭、移动数据可用时）：
 #     wlan0        flags=<NO-CARRIER,...,UP>     无 IPv4（已关）
-#     rmnet_data3  flags=<>                      有 <内网IP>，且 ping 223.5.5.5 通
-#     rmnet_data4  flags=<>                      有 <内网IP>
+#     rmnet_data3  flags=<>                      有 10.88.52.30，且 ping 223.5.5.5 通
+#     rmnet_data4  flags=<>                      有 10.94.45.82
 #   rmnet 是点对点链路，内核报的 state/flags 跟"能不能出网"没有关系，
 #   连 UP 位都没有也可能完全可用。于是检测永远失败 → 回退绑死配置里的 wlan0
 #   → 核心绑到一块已关闭的网卡 → 每条连接报 "interface wlan0 not found"

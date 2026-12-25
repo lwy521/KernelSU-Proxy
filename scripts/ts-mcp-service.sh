@@ -76,9 +76,9 @@ TS_SOCK=$TS_STATE/tailscaled.sock
 TS_LOG=$TS_STATE/tailscaled.log
 # [2026-12-15] 端口反代已下线：SOCKS5_PORT/LOCAL_PORT/TARGETS_FILE 全部移除。
 #   组网由 Concord 直接接管 100.64.0.0/10，探针一律直连 tailnet 地址，不再经 SOCKS5 中转。
-# [FIX 2026-12-15] 旧值（早前的探测地址）已不在 tailnet 里，e2e 每轮必超时(rc=28)。
-#   现由使用者按自己的 tailnet 对端地址配置。
-TS_IP=${TS_IP:-100.64.0.1}   # 改成你自己的 tailnet 节点地址
+# [FIX 2026-12-15] 旧值 100.126.173.70 已不在 tailnet 里，e2e 每轮必超时(rc=28)。
+#   现指向 DESKTOP-FU7FCRE，同时跑 mcp-gateway:3100 与 new-api:3000。
+TS_IP=100.110.118.123
 TS_PORT=3100
 PID_DIR=/data/adb/tailscale
 LOG=/data/local/tmp/ts-mcp-service.log
@@ -131,7 +131,7 @@ if [ -z "$CONCORD_MODE" ]; then
 fi
 CONCORD_CTL=/data/adb/modules/ts_mcp_gateway/scripts/ts-concord-service.sh
 
-SERVICE_D_VER=8.12              # 版本标记：模块据此判断是否覆盖，防旧版冲掉现场补丁
+SERVICE_D_VER=8.13              # 版本标记：模块据此判断是否覆盖，防旧版冲掉现场补丁
 
 # 进程身份校验：pid + starttime，排除 pid 复用与僵尸
 # kill -0 对僵尸进程返回成功（实测 pid=1863 state=Z 仍 alive），故必须看 /proc/pid/stat
@@ -333,7 +333,7 @@ tcp_alive() { # $1=port
 # 只看默认路由 + TCP 连通, 不用 DNS(避免 DNS 故障污染判据)
 net_online() {
   # [FIX 2026-10-25] 原判断 `ip route show default` 输出非空即可,
-  #   但本机该命令会输出 scope link 路由(如 <示例内网>/30) 和 VPN 主机路由,
+  #   但本机该命令会输出 scope link 路由(如 10.100.128.44/30) 和 VPN 主机路由,
   #   导致门闩形同虚设, 永远判定"有网"。
   #   注意: Android 的默认路由在独立路由表(wlan0/rmnet_*/dummy0), 主表看不到,
   #   必须用 `table all` 才能查到。dummy0 是 Android 占位表, 需排除。
@@ -364,14 +364,11 @@ net_online() {
 
 # ---- v9.3: L2 对端层判据(对端机器还活着吗) ----
 # [2026-12-15] 改为直连探针：端口反代已下线，链路里没有 SOCKS5 中转，
-#   直接打 tailnet 地址。可打对端另一个端口做交叉验证。
+#   直接打 tailnet 地址。打对端的另一个端口(3000 new-api)做交叉验证。
 #   若 3000 通而 3100 不通 → 对端 MCP 服务挂了
 #   若 3000 也不通 → 要么对端整机下线, 要么隧道坏(交给 L3 区分)
 peer_alive() {
   [ "$HAVE_CURL" -eq 1 ] || return 2   # 2=无法判断
-  # 对端地址仍是默认占位（未配置）时不探测，按"对端正常"处理：
-  #   返回 2 会触发保守重启，返回 1 会误报对端下线，均不合适。
-  [ "$TS_IP" = "100.64.0.1" ] && return 0
   local code
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time $PROBE_TIMEOUT \
     "http://$TS_IP:$PEER_ALIVE_PORT$PEER_ALIVE_PATH" 2>/dev/null)
@@ -710,7 +707,7 @@ tailnet_stats() {
       fi
     fi
     # 本机 tailnet IP：日志里只出现 peer 的地址，拿不到可靠的自有 IP。
-    #   宁可不显示，也不要错显示成对端地址（之前误显示成对端地址）。
+    #   宁可不显示，也不要错显示成对端地址（之前误显示成 100.126.173.70）。
     _ip=""
     # [2026-12-18] 新内核不再打印 "tsnet starting with hostname"，只 grep 日志会永远拿到
     #   默认名 ts-mcp-gateway。优先读 concord.yaml 的 mesh.tailscale.hostname。
@@ -811,53 +808,73 @@ group_delay_stats() {
 }
 
 # ---- v8.0: UI 状态快照（页面只 cat 文件，不再每次开页跑采集命令）----
-# 两个文件共用格式：首行 JSON 头（updatedAt/intervalMs/lastAttemptAt/lastError），
-# 其后各节用 UI_SEP 分隔，节序与页面解析顺序一一对应。
+# [2026-12-22] 快照格式 schema 2：
+#   首行 JSON 头（schema/updatedAt/intervalMs/lastAttemptAt/lastError），
+#   其后各节用「具名标记」@@name@@ 分隔，页面按名字取段，增删段不会再错位。
+#   schema 1（旧的 @@SEP@@ 位置分段）页面仍然能读，两边谁先升级都不会读崩。
 UI_SEP=@@SEP@@
 UI_CORE=/data/local/tmp/ts_ui_core.txt
 UI_PROXY=/data/local/tmp/ts_ui_proxy.txt
 ui_hdr() {
   _un=$(date +%s)
-  printf '{"updatedAt":%s,"intervalMs":%s,"lastAttemptAt":%s,"lastError":null}\n' \
+  printf '{"schema":2,"updatedAt":%s,"intervalMs":%s,"lastAttemptAt":%s,"lastError":null}\n' \
     "$_un" "$(( $(sync_iv HEALTH 30) * 1000 ))" "$_un"
 }
 ui_state() {
   _M=/data/adb/modules/ts_mcp_gateway
   # ---- core：配置 / 端口 / 版本 / 多目标 / 看门狗 / TUN / mihomo / 内存 ----
+  # [2026-12-22] 标记放在每段内容之前，页面按「@@name@@ → 下一个标记」取段
   _t=$UI_CORE.tmp.$$
   {
     ui_hdr
-    # [2026-12-15] 端口反代下线后 targets.json 已删除，这里保留一个空段占位，
-    #   维持与 WebUI 约定好的段序（少一段会让后面所有数据错位）。
-    echo "$UI_SEP"
-    netstat -tln 2>/dev/null | grep LISTEN; echo "$UI_SEP"
-    grep ^version= "$_M/module.prop" 2>/dev/null; echo "$UI_SEP"
-    cat /data/local/tmp/ts_mcp_multi.state 2>/dev/null; echo "$UI_SEP"
+    echo "@@netstat@@"
+    netstat -tln 2>/dev/null | grep LISTEN
+    echo "@@version@@"
+    grep ^version= "$_M/module.prop" 2>/dev/null
+    echo "@@multi@@"
+    cat /data/local/tmp/ts_mcp_multi.state 2>/dev/null
     _d=$(date +%F)
+    echo "@@watchdog@@"
     tail -n 120 "$LOG" 2>/dev/null | grep -F "[$_d " \
-      | sed -n 's/^\[[0-9-]* \([0-9:]*\)\] \[watchdog\] /\1 /p' | tail -n 50; echo "$UI_SEP"
-    cat "$_M/config/tun.conf" 2>/dev/null; echo "$UI_SEP"
+      | sed -n 's/^\[[0-9-]* \([0-9:]*\)\] \[watchdog\] /\1 /p' | tail -n 50
+    echo "@@tun@@"
+    cat "$_M/config/tun.conf" 2>/dev/null
+    echo "@@mihomo@@"
     if [ -e "$MIHOMO_DISABLED" ]; then echo MIHOMO:off; else echo MIHOMO:on; fi
-    ip link show mihomo0 2>/dev/null | grep -c mihomo0; echo "$UI_SEP"
+    ip link show mihomo0 2>/dev/null | grep -c mihomo0
+    echo "@@mem@@"
     cat /data/local/tmp/ts_mem_status 2>/dev/null
     :
-  } > "$_t" 2>/dev/null && mv -f "$_t" "$UI_CORE" 2>/dev/null || rm -f "$_t" 2>/dev/null
+  } > "$_t" 2>/dev/null \
+    && { mv -f "$_t" "$UI_CORE" 2>/dev/null && chmod 644 "$UI_CORE" 2>/dev/null; } \
+    || rm -f "$_t" 2>/dev/null
   # ---- proxy：状态 / 节点 / provider / 广告 / ADB / 测速 / 更新 / 端口统计 ----
   _t=$UI_PROXY.tmp.$$
   {
     ui_hdr
-    sh "$_M/config/proxy.sh" status 2>/dev/null; echo "$UI_SEP"
-    sh "$_M/config/proxy.sh" nodes 2>/dev/null | head -40; echo "$UI_SEP"
-    curl -s -m 3 "http://127.0.0.1:9090/providers/proxies/sub" 2>/dev/null; echo "$UI_SEP"
-    cat /data/local/tmp/ts_adblock_stats 2>/dev/null; echo "$UI_SEP"
-    cat /data/local/tmp/ts_adb_status 2>/dev/null; echo "$UI_SEP"
-    cat /data/local/tmp/ts_group_delay.json 2>/dev/null; echo "$UI_SEP"
-    cat /data/local/tmp/ts_update_status 2>/dev/null; echo "$UI_SEP"
-    cat /data/local/tmp/ts_proxy_stats.json 2>/dev/null; echo "$UI_SEP"
+    echo "@@status@@"
+    sh "$_M/config/proxy.sh" status 2>/dev/null
+    echo "@@nodes@@"
+    sh "$_M/config/proxy.sh" nodes 2>/dev/null | head -40
+    echo "@@providers@@"
+    curl -s -m 3 "http://127.0.0.1:9090/providers/proxies/sub" 2>/dev/null
+    echo "@@adblock@@"
+    cat /data/local/tmp/ts_adblock_stats 2>/dev/null
+    echo "@@adb@@"
+    cat /data/local/tmp/ts_adb_status 2>/dev/null
+    echo "@@delay@@"
+    cat /data/local/tmp/ts_group_delay.json 2>/dev/null
+    echo "@@update@@"
+    cat /data/local/tmp/ts_update_status 2>/dev/null
+    echo "@@stats@@"
+    cat /data/local/tmp/ts_proxy_stats.json 2>/dev/null
+    echo "@@traffic@@"
     # 最后一段：实时流量。前端直接读快照，省掉每几秒一次的 ksu.exec（同步阻塞会卡界面）
     curl -s -m 3 http://127.0.0.1:9090/traffic 2>/dev/null | grep -o '{.*}' | head -1
     :
-  } > "$_t" 2>/dev/null && mv -f "$_t" "$UI_PROXY" 2>/dev/null || rm -f "$_t" 2>/dev/null
+  } > "$_t" 2>/dev/null \
+    && { mv -f "$_t" "$UI_PROXY" 2>/dev/null && chmod 644 "$UI_PROXY" 2>/dev/null; } \
+    || rm -f "$_t" 2>/dev/null
 }
 
 # ---- v8.1: netcheck 后台刷新（页面只读文件，避免同步阻塞 5~20s）----
@@ -1603,8 +1620,13 @@ _cleanup() {
   rm -f /data/local/tmp/ts_mcp_recovering 2>/dev/null
   # 唤醒前台 sleep，让 shell 立即走到 exit（toybox sh 的 trap 要等前台子进程返回）
   [ -n "${LOOP_SLEEP_PID:-}" ] && kill -TERM "$LOOP_SLEEP_PID" 2>/dev/null
-  # 不主动杀 tailscaled/proxy：由下一轮 start 时的 kill_port_user 处理，
-  #   避免信号风暴期间误杀正在工作的隧道
+  # [FIX 2026-12-24] 服务退出时核心也跟着停。
+  #   原来这里明确「不主动杀 tailscaled/proxy」，结果 do_stop 只 kill 服务进程后
+  #   FlClashCore 仍在跑、concord0 网卡还在、代理仍在工作 —— 用户点「关闭服务」
+  #   看到的就是「没关掉」。复用 ts-concord-service.sh stop：它先撤路由再杀进程，
+  #   不会出现「进程死了流量还进 TUN」的整机断网。
+  #   注意：watchdog 已被 do_stop 先停掉，这里停核心不会触发「STOPPED→立刻拉起」。
+  [ -x "$CONCORD_CTL" ] && sh "$CONCORD_CTL" stop >> "$LOG" 2>&1
   exit 0
 }
 trap '_cleanup' INT TERM

@@ -143,6 +143,16 @@ do_stop() {
   else
     echo "未找到运行中的服务"
   fi
+  # [FIX 2026-12-24] 必须显式停核心。
+  #   服务的 _cleanup() 注释写明「不主动杀 tailscaled/proxy」，do_stop 也只
+  #   kill 服务进程与 watchdog —— 结果 FlClashCore 继续跑、concord0 网卡还在、
+  #   代理仍在工作，用户看到的就是「点了关闭服务，怎么感觉没关掉」。
+  #   复用 ts-concord-service.sh stop（先撤路由再杀进程，避免整机断网）。
+  _cc=$M/scripts/ts-concord-service.sh
+  if [ -x "$_cc" ]; then
+    sh "$_cc" stop >/dev/null 2>&1
+    echo "已停止核心（concord）"
+  fi
   rm -f /data/local/tmp/ts_mcp_service.status 2>/dev/null
 }
 
